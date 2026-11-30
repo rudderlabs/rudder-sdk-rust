@@ -809,6 +809,66 @@ mod tests {
     }
 
     #[test]
+    fn complete_response_at_deadline_is_classified_not_timed_out() {
+        // Fixtures: response_at_deadline_is_classified,
+        // no_queue_response_at_deadline_is_classified (SDK-RUST-ASYNC-012)
+        let at_deadline = Duration::from_millis(30_001);
+        for profile in [RuntimeProfile::AsyncNoQueue, RuntimeProfile::SyncNoQueue] {
+            // Delivered event: success, never a timeout.
+            let seam = DeterministicSeam::new(vec![MockOutcome::Response {
+                status: 200,
+                headers: vec![],
+                duration: at_deadline,
+            }]);
+            seam.run(profile, RetryConfig::default(), &valid_track())
+                .unwrap();
+            assert_eq!(seam.observation.borrow().attempts.len(), 1);
+
+            // Terminal response keeps its terminal category.
+            let seam = DeterministicSeam::new(vec![MockOutcome::Response {
+                status: 400,
+                headers: vec![],
+                duration: at_deadline,
+            }]);
+            let err = seam
+                .run(profile, RetryConfig::default(), &valid_track())
+                .unwrap_err();
+            assert!(
+                matches!(err, AnalyticsError::InvalidRequest(_)),
+                "expected InvalidRequest, got {:?}",
+                err
+            );
+
+            // Retryable response keeps its real reason and Retry-After, and the
+            // sync blocking limit does not apply once the elapsed budget is spent.
+            let seam = DeterministicSeam::new(vec![MockOutcome::Response {
+                status: 429,
+                headers: vec![("retry-after", "120")],
+                duration: at_deadline,
+            }]);
+            let err = seam
+                .run(profile, RetryConfig::default(), &valid_track())
+                .unwrap_err();
+            match err {
+                AnalyticsError::RetryExhausted {
+                    reason,
+                    attempts,
+                    retry_after,
+                    ..
+                } => {
+                    assert_eq!(reason, RetryReason::ServerStatus(429));
+                    assert_eq!(attempts, 1);
+                    assert_eq!(retry_after, Some(Duration::from_secs(120)));
+                }
+                other => panic!("expected RetryExhausted(server-429), got {:?}", other),
+            }
+            let obs = seam.observation.borrow();
+            assert_eq!(obs.attempts.len(), 1);
+            assert!(obs.sleeps.is_empty());
+        }
+    }
+
+    #[test]
     fn retry_request_uses_only_remaining_elapsed_budget() {
         // Fixture: retry_request_uses_remaining_elapsed_budget (SDK-RUST-ASYNC-012)
         for profile in [RuntimeProfile::AsyncNoQueue, RuntimeProfile::SyncNoQueue] {

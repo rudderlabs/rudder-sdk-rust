@@ -477,15 +477,11 @@ impl RetryLoopState {
             return Ok(AttemptResolution::Completed);
         }
 
-        if now >= self.deadline {
-            return Err(AnalyticsError::RetryExhausted {
-                reason: RetryReason::ClientTimeout,
-                attempts: self.attempts,
-                elapsed,
-                retry_after: None,
-            });
-        }
-
+        // A complete response is always classified, even when the clock has
+        // reached the deadline by the time it is inspected. Only a request that
+        // the deadline interrupted carries `ClientTimeout` as its decision
+        // reason, so the elapsed-budget check below reports `client-timeout`
+        // for that case and the real reason for every other retryable outcome.
         match decision {
             DeliveryDecision::Success => Ok(AttemptResolution::Completed),
             DeliveryDecision::Terminal {
@@ -507,7 +503,8 @@ impl RetryLoopState {
                 self.last_reason = Some(reason);
                 self.last_retry_after = retry_after;
 
-                if self.attempts >= self.config.max_total_attempts() {
+                // The elapsed budget is spent: no wait or retry can start.
+                if now >= self.deadline || self.attempts >= self.config.max_total_attempts() {
                     return Err(AnalyticsError::RetryExhausted {
                         reason,
                         attempts: self.attempts,

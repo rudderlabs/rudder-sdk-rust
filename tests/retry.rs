@@ -20,6 +20,17 @@ enum ServerStep {
     },
     HoldUntilNotify(Arc<Notify>),
     StallForever,
+    /// Send the status line and headers, then a body shorter than Content-Length, then close.
+    TruncatedBody {
+        status: u16,
+        reason: &'static str,
+        headers: Vec<(String, String)>,
+    },
+    /// Send the status line and headers, then never finish the body.
+    StallBody {
+        status: u16,
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +116,13 @@ impl FakeDataplane {
                                 ServerStep::StallForever => {
                                     tokio::time::sleep(Duration::from_secs(60)).await;
                                 }
+                                ServerStep::TruncatedBody { status, reason, headers } => {
+                                    write_partial_body_response(&mut stream, status, reason, &headers).await;
+                                }
+                                ServerStep::StallBody { status, reason } => {
+                                    write_partial_body_response(&mut stream, status, reason, &[]).await;
+                                    tokio::time::sleep(Duration::from_secs(60)).await;
+                                }
                             }
                         });
                     }
@@ -147,6 +165,37 @@ async fn write_response(
     raw.push_str("\r\n");
     let _ = stream.write_all(raw.as_bytes()).await;
     let _ = stream.flush().await;
+}
+
+/// Write a response that announces a 100-byte body but sends only 10 bytes.
+async fn write_partial_body_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    headers: &[(String, String)],
+) {
+    let mut raw = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: 100\r\nConnection: close\r\n",
+        status, reason
+    );
+    for (name, value) in headers {
+        raw.push_str(&format!("{}: {}\r\n", name, value));
+    }
+    raw.push_str("\r\n");
+    raw.push_str("truncated.");
+    let _ = stream.write_all(raw.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+fn truncated(status: u16, reason: &'static str, headers: &[(&str, &str)]) -> ServerStep {
+    ServerStep::TruncatedBody {
+        status,
+        reason,
+        headers: headers
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect(),
+    }
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
@@ -580,6 +629,93 @@ async fn concurrent_async_sends_have_independent_retry_state() {
     assert_eq!(count_b, 1);
 }
 
+#[tokio::test]
+async fn async_truncated_body_keeps_status_classification() {
+    // Fixture: body_read_failure_keeps_status_classification (SDK-RUST-ASYNC-012)
+    // A terminal 401 with a truncated body does not retry.
+    let server = FakeDataplane::start(vec![truncated(401, "Unauthorized", &[])]).await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+    let result = analytics.send(&track_message("Truncated 401")).await;
+    let (count, _) = server.finish().await;
+    assert!(
+        matches!(result, Err(AnalyticsError::InvalidRequest(_))),
+        "expected InvalidRequest, got {:?}",
+        result
+    );
+    assert_eq!(count, 1, "a terminal status must not retry");
+
+    // A 429 with a truncated body keeps its reason and Retry-After.
+    let server = FakeDataplane::start(vec![truncated(
+        429,
+        "Too Many Requests",
+        &[("Retry-After", "120")],
+    )])
+    .await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+    let result = analytics.send(&track_message("Truncated 429")).await;
+    let (count, _) = server.finish().await;
+    assert_eq!(count, 1);
+    match result {
+        Err(AnalyticsError::RetryExhausted {
+            reason,
+            retry_after,
+            ..
+        }) => {
+            assert_eq!(reason, RetryReason::ServerStatus(429));
+            assert_eq!(retry_after, Some(Duration::from_secs(120)));
+        }
+        other => panic!("expected RetryExhausted(server-429), got {:?}", other),
+    }
+
+    // A 200 with a truncated body is a delivered event.
+    let server = FakeDataplane::start(vec![truncated(200, "OK", &[])]).await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+    let result = analytics.send(&track_message("Truncated 200")).await;
+    let (count, _) = server.finish().await;
+    assert!(result.is_ok(), "expected success, got {:?}", result);
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn async_body_stalled_until_deadline_keeps_received_success() {
+    // Fixture: body_read_failure_keeps_status_classification (SDK-RUST-ASYNC-012)
+    let server = FakeDataplane::start(vec![ServerStep::StallBody {
+        status: 200,
+        reason: "OK",
+    }])
+    .await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        RetryConfig {
+            max_retries: 3,
+            max_elapsed_retry_time: Duration::from_millis(150),
+            base_delay: Duration::from_millis(10),
+            max_backoff_delay: Duration::from_millis(20),
+            jitter_ratio: 0.0,
+        },
+    );
+    let start = Instant::now();
+    let result = analytics.send(&track_message("Stalled Body")).await;
+    let elapsed = start.elapsed();
+    let (count, _) = server.finish().await;
+    assert!(result.is_ok(), "a received 200 must not become a timeout: {:?}", result);
+    assert_eq!(count, 1);
+    assert!(elapsed < Duration::from_secs(2), "elapsed {:?}", elapsed);
+}
+
 #[cfg(feature = "sync")]
 mod sync_integration_tests {
     use super::*;
@@ -666,6 +802,53 @@ mod sync_integration_tests {
             }
             other => panic!("expected RetryableLater, got {:?}", other),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_truncated_body_keeps_status_classification() {
+        // Fixture: body_read_failure_keeps_status_classification (SDK-RUST-ASYNC-012)
+        let server = FakeDataplane::start(vec![
+            truncated(401, "Unauthorized", &[]),
+            truncated(429, "Too Many Requests", &[("Retry-After", "120")]),
+            truncated(200, "OK", &[]),
+        ])
+        .await;
+        let url = server.url.clone();
+
+        let results = tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                url,
+                fast_retry_config(3),
+            );
+            (
+                analytics.send(&track_message("Truncated 401")),
+                analytics.send(&track_message("Truncated 429")),
+                analytics.send(&track_message("Truncated 200")),
+            )
+        })
+        .await
+        .unwrap();
+
+        let (count, _) = server.finish().await;
+        assert_eq!(count, 3, "no truncated response may cause a retry");
+        assert!(
+            matches!(results.0, Err(AnalyticsError::InvalidRequest(_))),
+            "expected InvalidRequest, got {:?}",
+            results.0
+        );
+        match results.1 {
+            Err(AnalyticsError::RetryableLater {
+                reason,
+                retry_after,
+                ..
+            }) => {
+                assert_eq!(reason, RetryReason::ServerStatus(429));
+                assert_eq!(retry_after, Some(Duration::from_secs(120)));
+            }
+            other => panic!("expected RetryableLater(server-429), got {:?}", other),
+        }
+        assert!(results.2.is_ok(), "expected success, got {:?}", results.2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

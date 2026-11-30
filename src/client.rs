@@ -193,18 +193,29 @@ impl RudderAnalytics {
             .timeout(remaining)
             .json(rudder_message);
 
-        let fut = async {
-            let response = request.send().await.map_err(PostError::Reqwest)?;
-            let status = response.status();
-            let headers = response.headers().clone();
-            // Consume response body inside the monotonic deadline budget.
-            let _ = response.bytes().await.map_err(PostError::Reqwest)?;
-            Ok((status, headers))
-        };
-
-        tokio::time::timeout(remaining, fut)
+        let deadline = tokio::time::Instant::now() + remaining;
+        let response = tokio::time::timeout_at(deadline, request.send())
             .await
             .map_err(|_| PostError::DeadlineTimeout)?
+            .map_err(PostError::Reqwest)?;
+        let status = response.status();
+        let headers = response.headers().clone();
+
+        // The status line and headers decide the outcome. Drain the body inside
+        // the same deadline, but a body-read failure or a deadline during the
+        // body read must not turn a received status into a transport failure.
+        match tokio::time::timeout_at(deadline, response.bytes()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => debug!(
+                "ignoring response body read failure after status {}: {}",
+                status, err
+            ),
+            Err(_) => debug!(
+                "response body read reached the delivery deadline after status {}",
+                status
+            ),
+        }
+        Ok((status, headers))
     }
 }
 
@@ -330,8 +341,16 @@ impl SyncRudderAnalytics {
             .send()?;
         let status = response.status();
         let headers = response.headers().clone();
-        // Consume response body inside the request timeout budget.
-        let _ = response.bytes()?;
+
+        // The status line and headers decide the outcome. The request timeout
+        // still bounds the body read, but a body-read failure must not turn a
+        // received status into a transport failure.
+        if let Err(err) = response.bytes() {
+            debug!(
+                "ignoring response body read failure after status {}: {}",
+                status, err
+            );
+        }
         Ok((status, headers))
     }
 }

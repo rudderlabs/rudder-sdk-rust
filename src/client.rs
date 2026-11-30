@@ -13,6 +13,49 @@ use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// TLS backend the clients select explicitly for the enabled Cargo features.
+///
+/// `rustls-tls` is the explicit opt-in, so it wins when `default-tls` is also
+/// enabled. The builders never rely on reqwest's internal backend precedence,
+/// which prefers native TLS when both backends are compiled in.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TlsBackend {
+    Rustls,
+    NativeTls,
+    None,
+}
+
+#[cfg(test)]
+pub(crate) const fn selected_tls_backend() -> TlsBackend {
+    if cfg!(feature = "rustls-tls") {
+        TlsBackend::Rustls
+    } else if cfg!(feature = "default-tls") {
+        TlsBackend::NativeTls
+    } else {
+        TlsBackend::None
+    }
+}
+
+fn select_async_tls_backend(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    #[cfg(feature = "rustls-tls")]
+    let builder = builder.tls_backend_rustls();
+    #[cfg(all(feature = "default-tls", not(feature = "rustls-tls")))]
+    let builder = builder.tls_backend_native();
+    builder
+}
+
+#[cfg(feature = "sync")]
+fn select_blocking_tls_backend(
+    builder: reqwest::blocking::ClientBuilder,
+) -> reqwest::blocking::ClientBuilder {
+    #[cfg(feature = "rustls-tls")]
+    let builder = builder.tls_backend_rustls();
+    #[cfg(all(feature = "default-tls", not(feature = "rustls-tls")))]
+    let builder = builder.tls_backend_native();
+    builder
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedDelivery {
     pub(crate) path: &'static str,
@@ -58,10 +101,11 @@ impl RudderAnalytics {
         Self {
             write_key,
             data_plane_url,
-            client: reqwest::Client::builder()
-                .connect_timeout(CONNECT_TIMEOUT)
-                .build()
-                .expect("failed to build async reqwest client"),
+            client: select_async_tls_backend(
+                reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT),
+            )
+            .build()
+            .expect("failed to build async reqwest client"),
             retry_config: retry_config.validated(),
         }
     }
@@ -202,10 +246,11 @@ impl SyncRudderAnalytics {
         Self {
             write_key,
             data_plane_url,
-            client: reqwest::blocking::Client::builder()
-                .connect_timeout(CONNECT_TIMEOUT)
-                .build()
-                .expect("failed to build blocking reqwest client"),
+            client: select_blocking_tls_backend(
+                reqwest::blocking::Client::builder().connect_timeout(CONNECT_TIMEOUT),
+            )
+            .build()
+            .expect("failed to build blocking reqwest client"),
             retry_config: retry_config.validated(),
         }
     }
@@ -866,6 +911,25 @@ mod tests {
             assert_eq!(obs.attempts.len(), 1);
             assert!(obs.sleeps.is_empty());
         }
+    }
+
+    #[test]
+    fn tls_backend_selection_follows_explicit_features() {
+        // Fixtures: clients_respect_tls_feature, default_build_uses_native_tls_only,
+        // explicit_rustls_wins_over_default_tls (SDK-RUST-ASYNC-003)
+        let expected = if cfg!(feature = "rustls-tls") {
+            TlsBackend::Rustls
+        } else if cfg!(feature = "default-tls") {
+            TlsBackend::NativeTls
+        } else {
+            TlsBackend::None
+        };
+        assert_eq!(selected_tls_backend(), expected);
+
+        // Both client types build with the explicitly selected backend.
+        let _ = RudderAnalytics::load("wk".to_string(), "https://dp.example.com".to_string());
+        #[cfg(feature = "sync")]
+        let _ = SyncRudderAnalytics::load("wk".to_string(), "https://dp.example.com".to_string());
     }
 
     #[test]

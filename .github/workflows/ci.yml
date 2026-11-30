@@ -16,7 +16,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        features: [default-tls, rustls-tls, "default-tls,cli", "rustls-tls,cli"]
+        features:
+          - default-tls
+          - rustls-tls
+          - "default-tls,sync"
+          - "rustls-tls,sync"
+          - "default-tls,cli"
+          - "rustls-tls,cli"
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4

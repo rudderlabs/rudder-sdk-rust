@@ -23,6 +23,12 @@
 
 > For detailed documentation on the RudderStack Rust SDK, click [**here**](https://docs.rudderstack.com/stream-sources/rudderstack-sdk-integration-guides/rudderstack-rust-sdk).
 
+## Requirements
+
+- **Rust:** 1.85 or newer (`rust-version = "1.85"`).
+- **Async runtime:** The default `RudderAnalytics` client uses `reqwest::Client` and Tokio timers and runs inside a Tokio-compatible runtime.
+- **TLS features:** `default-tls` (default, `native-tls`) or `rustls-tls` (`rustls`).
+
 ## Getting Started with Rust SDK
 
 Include `rudderanalytics` as a dependency in your Rust application `Cargo.toml` file:
@@ -30,75 +36,128 @@ Include `rudderanalytics` as a dependency in your Rust application `Cargo.toml` 
 ```toml
 [dependencies]
 rudderanalytics = "<latest_version>"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-## Initializing the RudderStack Client
+### Default Async Client
 
 ```rust
-use rudderanalytics::client::RudderAnalytics;
-use rudderanalytics::message::{Identify, Track, Page, Group, Screen, Alias, Batch, Message, BatchMessage};
-
-let rudder_analytics = RudderAnalytics::load("YOUR_WRITE_KEY".to_string(), "YOUR_DATA_PLANE_URL".to_string());
-```
-
-## Sending Events
-
-Once the RudderStack client is initialized, you can use it to send your events. A sample call for track event is shown below:
-
-```rust
+use rudderanalytics::message::{Message, Track};
+use rudderanalytics::RudderAnalytics;
 use serde_json::json;
 
-rudder_analytics.send(&Message::Track(Track {
-    user_id: Some("sample_user_id".to_string()),
-    event: "Test Event".to_owned(),
-    properties: Some(json!({
-        "some property": "some value",
-        "some other property": "some other value",
-    })),
-    ..Default::default()
-})).expect("Failed to send data to Rudderstack");
+#[tokio::main]
+async fn main() {
+    let rudder_analytics = RudderAnalytics::load(
+        "YOUR_WRITE_KEY".to_string(),
+        "https://YOUR_DATA_PLANE_URL".to_string(),
+    );
+
+    rudder_analytics
+        .send(&Message::Track(Track {
+            user_id: Some("sample_user_id".to_string()),
+            event: "Test Event".to_owned(),
+            properties: Some(json!({
+                "some property": "some value",
+                "some other property": "some other value",
+            })),
+            ..Default::default()
+        }))
+        .await
+        .expect("Failed to send data to RudderStack");
+}
 ```
 
-For more information on the supported calls, refer to the [**documentation**](https://docs.rudderstack.com/stream-sources/rudderstack-sdk-integration-guides/rudderstack-rust-sdk#sending-events-from-rudderstack).
+### Opt-In Synchronous Client
 
-## Retry behavior
+If your application requires blocking delivery, enable the `sync` Cargo feature and use `SyncRudderAnalytics`:
 
-By default, `send()` retries transient delivery failures, including HTTP 429, HTTP 5xx, connection errors, and timeouts. Retries use bounded exponential backoff and honor the standard `Retry-After` response header when the dataplane returns one.
-
-To customize retry behavior, configure retries when initializing the client.
+```toml
+[dependencies]
+rudderanalytics = { version = "<latest_version>", features = ["sync"] }
+```
 
 ```rust
-use rudderanalytics::client::RudderAnalytics;
+use rudderanalytics::message::{Message, Track};
+use rudderanalytics::SyncRudderAnalytics;
+
+let rudder_analytics = SyncRudderAnalytics::load(
+    "YOUR_WRITE_KEY".to_string(),
+    "https://YOUR_DATA_PLANE_URL".to_string(),
+);
+
+rudder_analytics
+    .send(&Message::Track(Track {
+        user_id: Some("sample_user_id".to_string()),
+        event: "Test Event".to_owned(),
+        ..Default::default()
+    }))
+    .expect("Failed to send data to RudderStack");
+```
+
+## Retry Behavior
+
+Retries are mandatory for retryable delivery failures (HTTP 429, unclassified 4xx, 5xx, transport errors, and timeouts). Known terminal client errors (`400`, `401`, `403`, `404`, `413`, `415`, `422`) are never retried.
+
+Ratified defaults for both clients:
+
+- `max_retries`: `3` (up to 4 total attempts; clamped to `1..=10`)
+- `max_elapsed_retry_time`: `30s` monotonic budget across requests, response-body reads, and waits (clamped to `100ms..=300s`)
+- `base_delay`: `100ms` (clamped to `10ms..=30s`)
+- `max_backoff_delay`: `30s` (clamped to `base_delay..=300s`)
+- `jitter_ratio`: `0.2` positive jitter (clamped to `0.0..=1.0`)
+- Sync blocking cap: `5s` maximum wait per retry (`SyncRudderAnalytics` returns `Error::RetryableLater` with the full parsed `Retry-After` duration when a single wait exceeds 5 seconds)
+
+Every outgoing event receives a stable `messageId` before the first attempt and preserves it across retries. Retry attempts emit `Rsa-Retry-Attempt`, `Rsa-Since-Last-Attempt`, `Rsa-Since-First-Attempt`, and `Rsa-Retry-Reason` headers (omitted on the first attempt).
+
+Customize bounded retry options with `load_with_retry_config`:
+
+```rust
 use rudderanalytics::retry::RetryConfig;
+use rudderanalytics::RudderAnalytics;
 use std::time::Duration;
 
 let retry_config = RetryConfig {
-    max_retries: 1,
+    max_retries: 2,
+    max_elapsed_retry_time: Duration::from_secs(15),
     max_backoff_delay: Duration::from_secs(5),
     ..Default::default()
 };
 
 let rudder_analytics = RudderAnalytics::load_with_retry_config(
     "YOUR_WRITE_KEY".to_string(),
-    "YOUR_DATA_PLANE_URL".to_string(),
+    "https://YOUR_DATA_PLANE_URL".to_string(),
     retry_config,
 );
 ```
 
+## Migrating from v2 to v3
+
+| v2 API | v3 API |
+| --- | --- |
+| `use rudderanalytics::client::RudderAnalytics;` | Removed; import `rudderanalytics::RudderAnalytics` (async) or `rudderanalytics::SyncRudderAnalytics` (`sync` feature) |
+| Blocking `analytics.send(&msg)?` | Async `analytics.send(&msg).await?` (or `SyncRudderAnalytics::send(&msg)?` with `features = ["sync"]`) |
+| `RetryConfig { enabled: false, .. }` / `RetryConfig::disabled()` | Removed; retries are mandatory and `RetryConfig` values are clamped to SDK-owned bounds |
+| `reqwest` 0.11 | `reqwest` 0.13 (MSRV Rust 1.85+; `default-tls` uses `native-tls`, `rustls-tls` uses `rustls`) |
+| Generic `InvalidRequest` on retry exhaustion | Matchable `Error::RetryExhausted` and (sync) `Error::RetryableLater` preserving full `Retry-After` |
+
 ## Testing
 
-Run the default test suite:
+Run the default async test suite:
 
 ```bash
-cargo test --all
+cargo test --locked
 ```
 
-Retry behavior is covered by integration tests that use a local mock RudderStack HTTP API. These tests verify HTTP 429 retries, `Retry-After`, retry exhaustion, terminal 4xx responses, 5xx retries, and the expected `POST /v1/track` request shape.
-
-Run only the retry integration tests:
+Run the full feature matrix matching CI:
 
 ```bash
-cargo test --test retry
+cargo test --locked --no-default-features --features "default-tls"
+cargo test --locked --no-default-features --features "rustls-tls"
+cargo test --locked --no-default-features --features "default-tls,sync"
+cargo test --locked --no-default-features --features "rustls-tls,sync"
+cargo test --locked --no-default-features --features "default-tls,cli"
+cargo test --locked --no-default-features --features "rustls-tls,cli"
 ```
 
 ## Contribute
@@ -132,8 +191,3 @@ For more information on any of the sections covered in this readme, you can [**c
 [rudderstack-blog]: https://rudderstack.com/blog/
 [hackernews]: https://news.ycombinator.com/item?id=21081756
 [producthunt]: https://www.producthunt.com/posts/rudderstack
-[mit_license]: https://opensource.org/licenses/MIT
-[agplv3_license]: https://www.gnu.org/licenses/agpl-3.0-standalone.html
-[sspl_license]: https://www.mongodb.com/licensing/server-side-public-license
-[config-generator]: https://github.com/rudderlabs/config-generator
-[config-generator-section]: https://github.com/rudderlabs/rudder-server/blob/master/README.md#rudderstack-config-generator

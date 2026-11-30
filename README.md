@@ -110,6 +110,19 @@ Ratified defaults for both clients:
 
 Every outgoing event receives a stable `messageId` before the first attempt and preserves it across retries. Retry attempts emit `Rsa-Retry-Attempt`, `Rsa-Since-Last-Attempt`, `Rsa-Since-First-Attempt`, and `Rsa-Retry-Reason` headers (omitted on the first attempt).
 
+If you resend an event after `Error::RetryableLater` or `Error::RetryExhausted`, set `message_id` on the message first. A non-empty `message_id` is sent unchanged, so the resend carries the same `messageId` as the earlier attempts and is not a new event. Without it, each `send` generates a new `messageId`:
+
+```rust
+use rudderanalytics::message::{Message, Track};
+
+let message = Message::Track(Track {
+    message_id: Some("order-1234-completed".to_string()),
+    user_id: Some("user-1".to_string()),
+    event: "Order Completed".to_string(),
+    ..Default::default()
+});
+```
+
 Customize bounded retry options with `load_with_retry_config`:
 
 ```rust
@@ -140,6 +153,7 @@ let rudder_analytics = RudderAnalytics::load_with_retry_config(
 | `RetryConfig { enabled: false, .. }` / `RetryConfig::disabled()` | Removed; retries are mandatory and `RetryConfig` values are clamped to SDK-owned bounds |
 | `reqwest` 0.11 | `reqwest` 0.13 (MSRV Rust 1.85+; `default-tls` uses `native-tls`, `rustls-tls` uses `rustls`) |
 | Generic `InvalidRequest` on retry exhaustion | Matchable `Error::RetryExhausted` and (sync) `Error::RetryableLater` preserving full `Retry-After` |
+| Message structs without a `messageId` field | `Identify`, `Track`, `Page`, `Screen`, `Group`, and `Alias` have an optional `message_id`; struct literals without `..Default::default()` must add `message_id: None` |
 
 ## Testing
 

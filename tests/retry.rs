@@ -1,5 +1,5 @@
 use rudderanalytics::errors::Error as AnalyticsError;
-use rudderanalytics::message::{Message, Track};
+use rudderanalytics::message::{Batch, BatchMessage, Message, Track};
 use rudderanalytics::retry::{RetryConfig, RetryReason};
 use rudderanalytics::RudderAnalytics;
 use std::collections::VecDeque;
@@ -716,6 +716,86 @@ async fn async_body_stalled_until_deadline_keeps_received_success() {
     assert!(elapsed < Duration::from_secs(2), "elapsed {:?}", elapsed);
 }
 
+fn body_json(request: &RecordedRequest) -> serde_json::Value {
+    serde_json::from_str(&request.body).expect("request body must be JSON")
+}
+
+#[tokio::test]
+async fn async_caller_message_id_is_kept_across_retries_and_resends() {
+    // Fixture: caller_message_id_is_preserved (SDK-RUST-ASYNC-013)
+    let server = FakeDataplane::start(vec![
+        respond(503, "Service Unavailable"),
+        respond(200, "OK"),
+        respond(200, "OK"),
+    ])
+    .await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+    let message = Message::Track(Track {
+        message_id: Some("caller-message-1".to_string()),
+        user_id: Some("user-1".to_string()),
+        event: "Caller Id".to_string(),
+        ..Default::default()
+    });
+
+    analytics.send(&message).await.unwrap();
+    // A second send of the same message, as after RetryableLater or RetryExhausted.
+    analytics.send(&message).await.unwrap();
+    let (count, requests) = server.finish().await;
+
+    assert_eq!(count, 3);
+    for request in &requests {
+        assert_eq!(body_json(request)["messageId"], "caller-message-1");
+    }
+}
+
+#[tokio::test]
+async fn async_batch_items_keep_caller_message_ids_and_generate_missing_ones() {
+    // Fixture: caller_message_id_is_preserved (SDK-RUST-ASYNC-013)
+    let server = FakeDataplane::start(vec![
+        respond(503, "Service Unavailable"),
+        respond(200, "OK"),
+    ])
+    .await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+    let message = Message::Batch(Batch {
+        batch: vec![
+            BatchMessage::Track(Track {
+                message_id: Some("caller-batch-item".to_string()),
+                user_id: Some("user-1".to_string()),
+                event: "With Id".to_string(),
+                ..Default::default()
+            }),
+            BatchMessage::Track(Track {
+                message_id: Some(String::new()),
+                user_id: Some("user-2".to_string()),
+                event: "Empty Id".to_string(),
+                ..Default::default()
+            }),
+        ],
+        ..Default::default()
+    });
+
+    analytics.send(&message).await.unwrap();
+    let (count, requests) = server.finish().await;
+
+    assert_eq!(count, 2);
+    let first = body_json(&requests[0]);
+    let retry = body_json(&requests[1]);
+    assert_eq!(first["batch"][0]["messageId"], "caller-batch-item");
+    let generated = first["batch"][1]["messageId"].as_str().unwrap();
+    assert!(!generated.is_empty(), "an empty caller id must be replaced");
+    assert_eq!(retry["batch"][0]["messageId"], "caller-batch-item");
+    assert_eq!(retry["batch"][1]["messageId"].as_str(), Some(generated));
+}
+
 #[cfg(feature = "sync")]
 mod sync_integration_tests {
     use super::*;
@@ -849,6 +929,42 @@ mod sync_integration_tests {
             other => panic!("expected RetryableLater(server-429), got {:?}", other),
         }
         assert!(results.2.is_ok(), "expected success, got {:?}", results.2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_caller_message_id_is_kept_across_retries_and_resends() {
+        // Fixture: caller_message_id_is_preserved (SDK-RUST-ASYNC-013)
+        let server = FakeDataplane::start(vec![
+            respond(503, "Service Unavailable"),
+            respond(200, "OK"),
+            respond(200, "OK"),
+        ])
+        .await;
+        let url = server.url.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                url,
+                fast_retry_config(3),
+            );
+            let message = Message::Track(Track {
+                message_id: Some("caller-message-1".to_string()),
+                user_id: Some("user-1".to_string()),
+                event: "Caller Id".to_string(),
+                ..Default::default()
+            });
+            analytics.send(&message).unwrap();
+            analytics.send(&message).unwrap();
+        })
+        .await
+        .unwrap();
+
+        let (count, requests) = server.finish().await;
+        assert_eq!(count, 3);
+        for request in &requests {
+            assert_eq!(body_json(request)["messageId"], "caller-message-1");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

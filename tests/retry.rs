@@ -796,6 +796,57 @@ async fn async_batch_items_keep_caller_message_ids_and_generate_missing_ones() {
     assert_eq!(retry["batch"][1]["messageId"].as_str(), Some(generated));
 }
 
+/// A reqwest retry policy that would retry 503 inside reqwest, invisible to the SDK.
+fn caller_retry_policy_for_503() -> reqwest::retry::Builder {
+    reqwest::retry::for_host("127.0.0.1")
+        .no_budget()
+        .classify_fn(|req_rep| {
+            if req_rep.status() == Some(reqwest::StatusCode::SERVICE_UNAVAILABLE) {
+                req_rep.retryable()
+            } else {
+                req_rep.success()
+            }
+        })
+}
+
+fn custom_transport_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-custom-transport", "yes".parse().unwrap());
+    headers
+}
+
+#[tokio::test]
+async fn async_http_client_builder_is_used_and_sdk_keeps_retry_control() {
+    // Fixture: caller_http_client_builder_keeps_sdk_retry_control (SDK-RUST-ASYNC-015)
+    let server = FakeDataplane::start(vec![
+        respond(503, "Service Unavailable"),
+        respond(200, "OK"),
+    ])
+    .await;
+    let builder = reqwest::Client::builder()
+        .default_headers(custom_transport_headers())
+        .retry(caller_retry_policy_for_503());
+    let analytics = RudderAnalytics::load_with_http_client_builder(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+        builder,
+    )
+    .expect("builder must produce a client");
+
+    analytics.send(&track_message("Custom Transport")).await.unwrap();
+    let (count, requests) = server.finish().await;
+
+    assert_eq!(count, 2);
+    for request in &requests {
+        assert_eq!(request.header("x-custom-transport"), Some("yes"));
+    }
+    // The second request is an SDK retry, not a hidden reqwest retry.
+    assert!(requests[0].header("rsa-retry-attempt").is_none());
+    assert_eq!(requests[1].header("rsa-retry-attempt"), Some("1"));
+    assert_eq!(requests[1].header("rsa-retry-reason"), Some("server-503"));
+}
+
 #[cfg(feature = "sync")]
 mod sync_integration_tests {
     use super::*;
@@ -965,6 +1016,41 @@ mod sync_integration_tests {
         for request in &requests {
             assert_eq!(body_json(request)["messageId"], "caller-message-1");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_http_client_builder_is_used_and_sdk_keeps_retry_control() {
+        // Fixture: caller_http_client_builder_keeps_sdk_retry_control (SDK-RUST-ASYNC-015)
+        let server = FakeDataplane::start(vec![
+            respond(503, "Service Unavailable"),
+            respond(200, "OK"),
+        ])
+        .await;
+        let url = server.url.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let builder = reqwest::blocking::Client::builder()
+                .default_headers(custom_transport_headers())
+                .retry(caller_retry_policy_for_503());
+            let analytics = SyncRudderAnalytics::load_with_http_client_builder(
+                "write-key".to_string(),
+                url,
+                fast_retry_config(3),
+                builder,
+            )
+            .expect("builder must produce a client");
+            analytics.send(&track_message("Custom Transport")).unwrap();
+        })
+        .await
+        .unwrap();
+
+        let (count, requests) = server.finish().await;
+        assert_eq!(count, 2);
+        for request in &requests {
+            assert_eq!(request.header("x-custom-transport"), Some("yes"));
+        }
+        assert!(requests[0].header("rsa-retry-attempt").is_none());
+        assert_eq!(requests[1].header("rsa-retry-attempt"), Some("1"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

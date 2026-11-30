@@ -144,6 +144,29 @@ let rudder_analytics = RudderAnalytics::load_with_retry_config(
 );
 ```
 
+## Custom HTTP Transport
+
+Both clients build their own reqwest client by default. If you need a private CA certificate, a proxy, or other transport settings, pass a reqwest client builder instead:
+
+```rust
+use rudderanalytics::retry::RetryConfig;
+use rudderanalytics::RudderAnalytics;
+
+let builder = reqwest::Client::builder()
+    .proxy(reqwest::Proxy::https("http://proxy.internal:3128")?);
+
+let rudder_analytics = RudderAnalytics::load_with_http_client_builder(
+    "YOUR_WRITE_KEY".to_string(),
+    "https://YOUR_DATA_PLANE_URL".to_string(),
+    RetryConfig::default(),
+    builder,
+)?;
+```
+
+With the `sync` feature, `SyncRudderAnalytics::load_with_http_client_builder` takes a `reqwest::blocking::ClientBuilder`.
+
+You own the transport settings on the builder: TLS backend and certificates, proxy, connection pool, connect timeout, redirects, and default headers. The SDK keeps sole control of retries. It disables reqwest's built-in retries before it builds the client, so `RetryConfig` controls every retry, and each request still has a timeout equal to the remaining delivery deadline.
+
 ## Migrating from v2 to v3
 
 | v2 API | v3 API |
@@ -153,6 +176,7 @@ let rudder_analytics = RudderAnalytics::load_with_retry_config(
 | `RetryConfig { enabled: false, .. }` / `RetryConfig::disabled()` | Removed; retries are mandatory and `RetryConfig` values are clamped to SDK-owned bounds |
 | `reqwest` 0.11 | `reqwest` 0.13 (MSRV Rust 1.85+; `default-tls` uses `native-tls`, `rustls-tls` uses `rustls`) |
 | Generic `InvalidRequest` on retry exhaustion | Matchable `Error::RetryExhausted` and (sync) `Error::RetryableLater` preserving full `Retry-After` |
+| Public `client` field for a custom `reqwest` client | `load_with_http_client_builder` with a `reqwest::ClientBuilder` (or `reqwest::blocking::ClientBuilder` for `SyncRudderAnalytics`); the SDK disables reqwest's own retries |
 | Message structs without a `messageId` field | `Identify`, `Track`, `Page`, `Screen`, `Group`, and `Alias` have an optional `message_id`; struct literals without `..Default::default()` must add `message_id: None` |
 
 ## Testing

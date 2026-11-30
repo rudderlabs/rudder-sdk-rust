@@ -110,6 +110,39 @@ impl RudderAnalytics {
         }
     }
 
+    /// Initialize the async RudderStack client from a caller-configured reqwest
+    /// client builder.
+    ///
+    /// Use this constructor only when the default transport does not fit, for
+    /// example to trust a private CA certificate or to send through a proxy.
+    /// The caller owns the transport settings on the builder: TLS backend and
+    /// certificates, proxy, connection pool, connect timeout, redirects, and
+    /// default headers. The SDK does not apply its own TLS backend selection or
+    /// default connect timeout to this builder.
+    ///
+    /// The SDK keeps sole control of delivery retries. It disables reqwest's
+    /// built-in retries (`reqwest::retry::never()`) before it builds the client,
+    /// so `retry_config` controls every retry. Each request still has a timeout
+    /// equal to the remaining delivery deadline, which overrides any timeout on
+    /// the builder.
+    ///
+    /// Returns `Error::SendRequestError` if reqwest cannot build the client.
+    pub fn load_with_http_client_builder(
+        write_key: String,
+        data_plane_url: String,
+        retry_config: RetryConfig,
+        http_client_builder: reqwest::ClientBuilder,
+    ) -> Result<Self, AnalyticsError> {
+        Ok(Self {
+            write_key,
+            data_plane_url,
+            client: http_client_builder
+                .retry(reqwest::retry::never())
+                .build()?,
+            retry_config: retry_config.validated(),
+        })
+    }
+
     /// Return the validated retry configuration used by this client.
     pub fn retry_config(&self) -> &RetryConfig {
         &self.retry_config
@@ -264,6 +297,39 @@ impl SyncRudderAnalytics {
             .expect("failed to build blocking reqwest client"),
             retry_config: retry_config.validated(),
         }
+    }
+
+    /// Initialize the blocking RudderStack client from a caller-configured
+    /// reqwest blocking client builder.
+    ///
+    /// Use this constructor only when the default transport does not fit, for
+    /// example to trust a private CA certificate or to send through a proxy.
+    /// The caller owns the transport settings on the builder: TLS backend and
+    /// certificates, proxy, connection pool, connect timeout, redirects, and
+    /// default headers. The SDK does not apply its own TLS backend selection or
+    /// default connect timeout to this builder.
+    ///
+    /// The SDK keeps sole control of delivery retries. It disables reqwest's
+    /// built-in retries (`reqwest::retry::never()`) before it builds the client,
+    /// so `retry_config` controls every retry. Each request still has a timeout
+    /// equal to the remaining delivery deadline, which overrides any timeout on
+    /// the builder.
+    ///
+    /// Returns `Error::SendRequestError` if reqwest cannot build the client.
+    pub fn load_with_http_client_builder(
+        write_key: String,
+        data_plane_url: String,
+        retry_config: RetryConfig,
+        http_client_builder: reqwest::blocking::ClientBuilder,
+    ) -> Result<Self, AnalyticsError> {
+        Ok(Self {
+            write_key,
+            data_plane_url,
+            client: http_client_builder
+                .retry(reqwest::retry::never())
+                .build()?,
+            retry_config: retry_config.validated(),
+        })
     }
 
     /// Return the validated retry configuration used by this client.

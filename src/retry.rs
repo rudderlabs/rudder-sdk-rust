@@ -612,6 +612,49 @@ mod tests {
     }
 
     #[test]
+    fn retry_config_fixture_values_are_clamped() {
+        // Fixtures: retry_config_low_values_are_clamped,
+        // retry_config_high_values_are_clamped (SDK-RUST-ASYNC-014)
+        let low = RetryConfig {
+            max_retries: 0,
+            max_elapsed_retry_time: Duration::from_millis(50),
+            base_delay: Duration::from_millis(1),
+            max_backoff_delay: Duration::from_millis(5),
+            jitter_ratio: f64::NAN,
+        }
+        .validated();
+        assert_eq!(
+            low,
+            RetryConfig {
+                max_retries: 1,
+                max_elapsed_retry_time: Duration::from_millis(100),
+                base_delay: Duration::from_millis(10),
+                max_backoff_delay: Duration::from_millis(10),
+                jitter_ratio: 0.0,
+            }
+        );
+
+        let high = RetryConfig {
+            max_retries: 50,
+            max_elapsed_retry_time: Duration::from_secs(3_600),
+            base_delay: Duration::from_secs(60),
+            max_backoff_delay: Duration::from_secs(600),
+            jitter_ratio: 1.5,
+        }
+        .validated();
+        assert_eq!(
+            high,
+            RetryConfig {
+                max_retries: 10,
+                max_elapsed_retry_time: Duration::from_secs(300),
+                base_delay: Duration::from_secs(30),
+                max_backoff_delay: Duration::from_secs(300),
+                jitter_ratio: 1.0,
+            }
+        );
+    }
+
+    #[test]
     fn classifies_core_http_status_policy() {
         // Fixtures: http_200_success, http_301_final_terminal_redirect,
         // http_400..422 terminal, http_429, http_500..504, optional_http_408/501

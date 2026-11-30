@@ -914,6 +914,42 @@ mod tests {
     }
 
     #[test]
+    fn retry_keeps_message_id_and_sends_retry_headers_with_fixture_timing() {
+        // Fixture: retry_keeps_message_id_and_sends_retry_headers (SDK-RUST-ASYNC-013)
+        for profile in [RuntimeProfile::AsyncNoQueue, RuntimeProfile::SyncNoQueue] {
+            let seam = DeterministicSeam::new(vec![
+                MockOutcome::Response {
+                    status: 503,
+                    headers: vec![],
+                    duration: Duration::from_millis(50),
+                },
+                MockOutcome::Response {
+                    status: 200,
+                    headers: vec![],
+                    duration: Duration::ZERO,
+                },
+            ]);
+            seam.run(profile, RetryConfig::default(), &valid_track())
+                .unwrap();
+
+            let obs = seam.observation.borrow();
+            assert_eq!(obs.attempts.len(), 2);
+            assert!(obs.attempts[0].headers.is_empty());
+            let retry = &obs.attempts[1].headers;
+            assert_eq!(retry.get(HEADER_RETRY_ATTEMPT).unwrap(), "1");
+            assert_eq!(retry.get(HEADER_SINCE_LAST_ATTEMPT).unwrap(), "150");
+            assert_eq!(retry.get(HEADER_SINCE_FIRST_ATTEMPT).unwrap(), "150");
+            assert_eq!(retry.get(HEADER_RETRY_REASON).unwrap(), "server-503");
+
+            let body0: Value = serde_json::from_str(&obs.attempts[0].payload_json).unwrap();
+            let body1: Value = serde_json::from_str(&obs.attempts[1].payload_json).unwrap();
+            let message_id = body0["messageId"].as_str().unwrap();
+            assert!(!message_id.is_empty());
+            assert_eq!(body1["messageId"].as_str(), Some(message_id));
+        }
+    }
+
+    #[test]
     fn tls_backend_selection_follows_explicit_features() {
         // Fixtures: clients_respect_tls_feature, default_build_uses_native_tls_only,
         // explicit_rustls_wins_over_default_tls (SDK-RUST-ASYNC-003)

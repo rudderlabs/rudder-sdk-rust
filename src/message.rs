@@ -18,6 +18,15 @@ pub enum Message {
 /// An identify event.
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Identify {
+    /// Stable event identity (`messageId`).
+    ///
+    /// If this is a non-empty value, both clients send it unchanged on every
+    /// attempt. Set it to resend the same event after `RetryableLater` or
+    /// `RetryExhausted` without creating a duplicate. If it is `None` or empty,
+    /// the client generates one `messageId` per `send` and keeps it across retries.
+    #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+
     /// The user id associated with this message.
     #[serde(rename = "userId", skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -46,6 +55,15 @@ pub struct Identify {
 /// A track event.
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Track {
+    /// Stable event identity (`messageId`).
+    ///
+    /// If this is a non-empty value, both clients send it unchanged on every
+    /// attempt. Set it to resend the same event after `RetryableLater` or
+    /// `RetryExhausted` without creating a duplicate. If it is `None` or empty,
+    /// the client generates one `messageId` per `send` and keeps it across retries.
+    #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+
     /// The user id associated with this message.
     #[serde(rename = "userId", skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -77,6 +95,15 @@ pub struct Track {
 /// A page event.
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Page {
+    /// Stable event identity (`messageId`).
+    ///
+    /// If this is a non-empty value, both clients send it unchanged on every
+    /// attempt. Set it to resend the same event after `RetryableLater` or
+    /// `RetryExhausted` without creating a duplicate. If it is `None` or empty,
+    /// the client generates one `messageId` per `send` and keeps it across retries.
+    #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+
     /// The user id associated with this message.
     #[serde(rename = "userId", skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -108,6 +135,15 @@ pub struct Page {
 /// A screen event.
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Screen {
+    /// Stable event identity (`messageId`).
+    ///
+    /// If this is a non-empty value, both clients send it unchanged on every
+    /// attempt. Set it to resend the same event after `RetryableLater` or
+    /// `RetryExhausted` without creating a duplicate. If it is `None` or empty,
+    /// the client generates one `messageId` per `send` and keeps it across retries.
+    #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+
     /// The user id associated with this message.
     #[serde(rename = "userId", skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -139,6 +175,15 @@ pub struct Screen {
 /// A group event.
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Group {
+    /// Stable event identity (`messageId`).
+    ///
+    /// If this is a non-empty value, both clients send it unchanged on every
+    /// attempt. Set it to resend the same event after `RetryableLater` or
+    /// `RetryExhausted` without creating a duplicate. If it is `None` or empty,
+    /// the client generates one `messageId` per `send` and keeps it across retries.
+    #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+
     /// The user id associated with this message.
     #[serde(rename = "userId", skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -171,6 +216,15 @@ pub struct Group {
 /// An alias event.
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Alias {
+    /// Stable event identity (`messageId`).
+    ///
+    /// If this is a non-empty value, both clients send it unchanged on every
+    /// attempt. Set it to resend the same event after `RetryableLater` or
+    /// `RetryExhausted` without creating a duplicate. If it is `None` or empty,
+    /// the client generates one `messageId` per `send` and keeps it across retries.
+    #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+
     /// The user id associated with this message.
     #[serde(rename = "userId")]
     pub user_id: String,

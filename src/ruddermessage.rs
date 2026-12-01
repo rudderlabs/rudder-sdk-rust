@@ -14,9 +14,14 @@ pub enum Ruddermessage {
     Alias(Alias),
     Batch(Batch),
 }
+
 /// An identify event.
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Identify {
+    /// Stable unique identifier assigned before the first delivery attempt.
+    #[serde(rename = "messageId")]
+    pub message_id: String,
+
     /// The user id associated with this message.
     #[serde(rename = "userId", skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -33,7 +38,7 @@ pub struct Identify {
     #[serde(rename = "originalTimestamp")]
     pub original_timestamp: Option<DateTime<Utc>>,
 
-    /// sent at timestamp 
+    /// sent at timestamp
     #[serde(rename = "sentAt")]
     pub sent_at: Option<DateTime<Utc>>,
 
@@ -50,12 +55,15 @@ pub struct Identify {
 
     /// channel in payload
     pub channel: String,
-
 }
 
 /// A track event.
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Track {
+    /// Stable unique identifier assigned before the first delivery attempt.
+    #[serde(rename = "messageId")]
+    pub message_id: String,
+
     /// The user id associated with this message.
     #[serde(rename = "userId", skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -75,7 +83,7 @@ pub struct Track {
     #[serde(rename = "originalTimestamp")]
     pub original_timestamp: Option<DateTime<Utc>>,
 
-    /// sent at timestamp 
+    /// sent at timestamp
     #[serde(rename = "sentAt")]
     pub sent_at: Option<DateTime<Utc>>,
 
@@ -87,17 +95,20 @@ pub struct Track {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrations: Option<Value>,
 
-    // Type of method
+    /// Type of method
     pub r#type: String,
 
     /// channel in payload
     pub channel: String,
-
 }
 
 /// A page event.
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Page {
+    /// Stable unique identifier assigned before the first delivery attempt.
+    #[serde(rename = "messageId")]
+    pub message_id: String,
+
     /// The user id associated with this message.
     #[serde(rename = "userId", skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -117,7 +128,7 @@ pub struct Page {
     #[serde(rename = "originalTimestamp")]
     pub original_timestamp: Option<DateTime<Utc>>,
 
-    /// sent at timestamp 
+    /// sent at timestamp
     #[serde(rename = "sentAt")]
     pub sent_at: Option<DateTime<Utc>>,
 
@@ -129,17 +140,20 @@ pub struct Page {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrations: Option<Value>,
 
-    // Type of method
+    /// Type of method
     pub r#type: String,
 
     /// channel in payload
     pub channel: String,
-
 }
 
 /// A screen event.
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Screen {
+    /// Stable unique identifier assigned before the first delivery attempt.
+    #[serde(rename = "messageId")]
+    pub message_id: String,
+
     /// The user id associated with this message.
     #[serde(rename = "userId", skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -159,7 +173,7 @@ pub struct Screen {
     #[serde(rename = "originalTimestamp")]
     pub original_timestamp: Option<DateTime<Utc>>,
 
-    /// sent at timestamp 
+    /// sent at timestamp
     #[serde(rename = "sentAt")]
     pub sent_at: Option<DateTime<Utc>>,
 
@@ -171,17 +185,20 @@ pub struct Screen {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrations: Option<Value>,
 
-    // Type of method
+    /// Type of method
     pub r#type: String,
 
     /// channel in payload
     pub channel: String,
-
 }
 
 /// A group event.
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Group {
+    /// Stable unique identifier assigned before the first delivery attempt.
+    #[serde(rename = "messageId")]
+    pub message_id: String,
+
     /// The user id associated with this message.
     #[serde(rename = "userId", skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
@@ -202,7 +219,7 @@ pub struct Group {
     #[serde(rename = "originalTimestamp")]
     pub original_timestamp: Option<DateTime<Utc>>,
 
-    /// sent at timestamp 
+    /// sent at timestamp
     #[serde(rename = "sentAt")]
     pub sent_at: Option<DateTime<Utc>>,
 
@@ -214,17 +231,20 @@ pub struct Group {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrations: Option<Value>,
 
-    // Type of method
+    /// Type of method
     pub r#type: String,
 
     /// channel in payload
     pub channel: String,
-
 }
 
 /// An alias event.
 #[derive(PartialEq, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Alias {
+    /// Stable unique identifier assigned before the first delivery attempt.
+    #[serde(rename = "messageId")]
+    pub message_id: String,
+
     /// The user id associated with this message.
     #[serde(rename = "userId")]
     pub user_id: String,
@@ -241,7 +261,7 @@ pub struct Alias {
     #[serde(rename = "originalTimestamp")]
     pub original_timestamp: Option<DateTime<Utc>>,
 
-    /// sent at timestamp 
+    /// sent at timestamp
     #[serde(rename = "sentAt")]
     pub sent_at: Option<DateTime<Utc>>,
 
@@ -253,12 +273,11 @@ pub struct Alias {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrations: Option<Value>,
 
-    // Type of method
+    /// Type of method
     pub r#type: String,
 
     /// channel in payload
     pub channel: String,
-
 }
 
 /// A batch of events.
@@ -279,13 +298,12 @@ pub struct Batch {
     #[serde(rename = "originalTimestamp")]
     pub original_timestamp: Option<DateTime<Utc>>,
 
-    /// sent at timestamp 
+    /// sent at timestamp
     #[serde(rename = "sentAt")]
     pub sent_at: Option<DateTime<Utc>>,
 
-    // Type of method
+    /// Type of method
     pub r#type: String,
-
 }
 
 /// An enum containing all messages which may be placed inside a batch.

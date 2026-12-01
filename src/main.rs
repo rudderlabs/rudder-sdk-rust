@@ -1,7 +1,7 @@
 use clap::{Arg, Command};
 use log::debug;
-use rudderanalytics::client::RudderAnalytics;
 use rudderanalytics::message::Message;
+use rudderanalytics::SyncRudderAnalytics;
 use std::error::Error;
 use std::io;
 
@@ -47,23 +47,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     debug!("write-key: {}", write_key);
     debug!("data-plane-url: {}", data_plane_url);
 
-    let rudderanalytics = RudderAnalytics::load(write_key, data_plane_url);
+    let rudderanalytics = SyncRudderAnalytics::load(write_key, data_plane_url);
 
-    fn format() -> String {
+    fn read_stdin_line() -> String {
         let mut cmd_ln_inp = String::new();
         io::stdin()
             .read_line(&mut cmd_ln_inp)
-            .expect("Failed To read Input");
-        cmd_ln_inp.to_string()
+            .expect("Failed to read input");
+        cmd_ln_inp
     }
 
     let message = match matches.subcommand_name() {
-        Some("identify") => Message::Identify(serde_json::from_str(&format())?),
-        Some("track") => Message::Track(serde_json::from_str(&format())?),
-        Some("page") => Message::Page(serde_json::from_str(&format())?),
-        Some("screen") => Message::Screen(serde_json::from_str(&format())?),
-        Some("group") => Message::Group(serde_json::from_str(&format())?),
-        Some("alias") => Message::Alias(serde_json::from_str(&format())?),
+        Some("identify") => Message::Identify(serde_json::from_str(&read_stdin_line())?),
+        Some("track") => Message::Track(serde_json::from_str(&read_stdin_line())?),
+        Some("page") => Message::Page(serde_json::from_str(&read_stdin_line())?),
+        Some("screen") => Message::Screen(serde_json::from_str(&read_stdin_line())?),
+        Some("group") => Message::Group(serde_json::from_str(&read_stdin_line())?),
+        Some("alias") => Message::Alias(serde_json::from_str(&read_stdin_line())?),
         Some(_) => panic!("unknown message type"),
         None => panic!("subcommand is required"),
     };

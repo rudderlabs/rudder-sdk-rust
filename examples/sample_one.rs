@@ -1,13 +1,16 @@
-use rudderanalytics::client::RudderAnalytics;
 use rudderanalytics::message::{
     Alias, Batch, BatchMessage, Group, Identify, Message, Page, Screen, Track,
 };
+use rudderanalytics::RudderAnalytics;
 use serde_json::json;
-fn main() {
+
+#[tokio::main]
+async fn main() {
     let rudder_analytics = RudderAnalytics::load(
         "YOUR_WRITE_KEY".to_string(),
-        "YOUR_DATA_PLANE_URL".to_string(),
+        "https://YOUR_DATA_PLANE_URL".to_string(),
     );
+
     let identify_msg = Message::Identify(Identify {
         user_id: Some("sample_user_id".to_string()),
         traits: Some(json!({
@@ -90,29 +93,36 @@ fn main() {
 
     rudder_analytics
         .send(&identify_msg)
-        .expect("Identify call failed to send data to Rudderstack");
+        .await
+        .expect("Identify call failed to send data to RudderStack");
 
     rudder_analytics
         .send(&track_msg)
-        .expect("Track call failed to send data to Rudderstack");
+        .await
+        .expect("Track call failed to send data to RudderStack");
 
     rudder_analytics
         .send(&page_msg)
-        .expect("Page call failed to send data to Rudderstack");
+        .await
+        .expect("Page call failed to send data to RudderStack");
 
     rudder_analytics
         .send(&group_msg)
-        .expect("Group call failed to send data to Rudderstack");
+        .await
+        .expect("Group call failed to send data to RudderStack");
 
     rudder_analytics
         .send(&screen_msg)
-        .expect("Screen call failed to send data to Rudderstack");
+        .await
+        .expect("Screen call failed to send data to RudderStack");
 
     rudder_analytics
         .send(&alias_msg)
-        .expect("Alias call failed to send data to Rudderstack");
+        .await
+        .expect("Alias call failed to send data to RudderStack");
 
     rudder_analytics
         .send(&batch_msg)
-        .expect("Batch call failed to send data to Rudderstack");
+        .await
+        .expect("Batch call failed to send data to RudderStack");
 }

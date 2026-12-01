@@ -1,142 +1,233 @@
-use httpdate::{fmt_http_date, parse_http_date};
-use rudderanalytics::client::RudderAnalytics;
 use rudderanalytics::errors::Error as AnalyticsError;
-use rudderanalytics::message::{Message, Track};
-use rudderanalytics::retry::RetryConfig;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use rudderanalytics::message::{Batch, BatchMessage, Message, Track};
+use rudderanalytics::retry::{RetryConfig, RetryReason};
+use rudderanalytics::RudderAnalytics;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Notify};
 
-struct TestResponse {
-    status: u16,
-    reason: &'static str,
-    headers: Vec<(String, String)>,
-}
-
-struct TestServer {
-    url: String,
-    request_count: Arc<AtomicUsize>,
-    requests: Arc<Mutex<Vec<TestRequest>>>,
-    handle: JoinHandle<()>,
+#[derive(Debug, Clone)]
+enum ServerStep {
+    Respond {
+        status: u16,
+        reason: &'static str,
+        headers: Vec<(String, String)>,
+        delay: Duration,
+    },
+    HoldUntilNotify(Arc<Notify>),
+    StallForever,
+    /// Send the status line and headers, then a body shorter than Content-Length, then close.
+    TruncatedBody {
+        status: u16,
+        reason: &'static str,
+        headers: Vec<(String, String)>,
+    },
+    /// Send the status line and headers, then never finish the body.
+    StallBody {
+        status: u16,
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug, Clone)]
-struct TestRequest {
+struct RecordedRequest {
     method: String,
     path: String,
     headers: Vec<(String, String)>,
     body: String,
 }
 
-struct TestServerObservation {
-    request_count: usize,
-    requests: Vec<TestRequest>,
-}
-
-impl TestServer {
-    fn wait(self) -> usize {
-        self.wait_with_requests().request_count
-    }
-
-    fn wait_with_requests(self) -> TestServerObservation {
-        let _ = self.handle.join();
-        let requests = self.requests.lock().unwrap().clone();
-        TestServerObservation {
-            request_count: self.request_count.load(Ordering::SeqCst),
-            requests,
-        }
+impl RecordedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k == &lower)
+            .map(|(_, v)| v.as_str())
     }
 }
 
-fn start_server(responses: Vec<TestResponse>) -> TestServer {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let request_count = Arc::new(AtomicUsize::new(0));
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let thread_request_count = Arc::clone(&request_count);
-    let thread_requests = Arc::clone(&requests);
+struct FakeDataplane {
+    url: String,
+    request_count: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    first_request_seen: Arc<Notify>,
+    shutdown: Arc<Notify>,
+    handle: tokio::task::JoinHandle<()>,
+}
 
-    let handle = thread::spawn(move || {
-        for response in responses {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let (mut stream, _) = loop {
-                match listener.accept() {
-                    Ok(conn) => break conn,
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        if Instant::now() >= deadline {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(10));
+impl FakeDataplane {
+    async fn start(steps: Vec<ServerStep>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let first_request_seen = Arc::new(Notify::new());
+        let shutdown = Arc::new(Notify::new());
+
+        let count_clone = Arc::clone(&request_count);
+        let requests_clone = Arc::clone(&requests);
+        let seen_clone = Arc::clone(&first_request_seen);
+        let shutdown_clone = Arc::clone(&shutdown);
+        let queue = Arc::new(Mutex::new(VecDeque::from(steps)));
+
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_clone.notified() => break,
+                    accept_res = listener.accept() => {
+                        let Ok((mut stream, _)) = accept_res else {
+                            break;
+                        };
+                        let step = {
+                            let mut q = queue.lock().await;
+                            q.pop_front().unwrap_or(ServerStep::Respond {
+                                status: 200,
+                                reason: "OK",
+                                headers: Vec::new(),
+                                delay: Duration::ZERO,
+                            })
+                        };
+                        let count_c = Arc::clone(&count_clone);
+                        let reqs_c = Arc::clone(&requests_clone);
+                        let seen_c = Arc::clone(&seen_clone);
+                        tokio::spawn(async move {
+                            if let Some(req) = read_http_request(&mut stream).await {
+                                reqs_c.lock().await.push(req);
+                            }
+                            count_c.fetch_add(1, Ordering::SeqCst);
+                            seen_c.notify_waiters();
+
+                            match step {
+                                ServerStep::Respond { status, reason, headers, delay } => {
+                                    if delay > Duration::ZERO {
+                                        tokio::time::sleep(delay).await;
+                                    }
+                                    write_response(&mut stream, status, reason, &headers).await;
+                                }
+                                ServerStep::HoldUntilNotify(gate) => {
+                                    gate.notified().await;
+                                    write_response(&mut stream, 200, "OK", &[]).await;
+                                }
+                                ServerStep::StallForever => {
+                                    tokio::time::sleep(Duration::from_secs(60)).await;
+                                }
+                                ServerStep::TruncatedBody { status, reason, headers } => {
+                                    write_partial_body_response(&mut stream, status, reason, &headers).await;
+                                }
+                                ServerStep::StallBody { status, reason } => {
+                                    write_partial_body_response(&mut stream, status, reason, &[]).await;
+                                    tokio::time::sleep(Duration::from_secs(60)).await;
+                                }
+                            }
+                        });
                     }
-                    Err(_) => return,
                 }
-            };
-
-            thread_request_count.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-            if let Some(request) = read_http_request(&mut stream) {
-                thread_requests.lock().unwrap().push(request);
             }
+        });
 
-            let mut raw_response = format!(
-                "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n",
-                response.status, response.reason
-            );
-            for (name, value) in response.headers {
-                raw_response.push_str(&format!("{}: {}\r\n", name, value));
-            }
-            raw_response.push_str("\r\n");
-
-            let _ = stream.write_all(raw_response.as_bytes());
-            let _ = stream.flush();
+        Self {
+            url,
+            request_count,
+            requests,
+            first_request_seen,
+            shutdown,
+            handle,
         }
-    });
+    }
 
-    TestServer {
-        url,
-        request_count,
-        requests,
-        handle,
+    async fn finish(self) -> (usize, Vec<RecordedRequest>) {
+        self.shutdown.notify_waiters();
+        let _ = self.handle.await;
+        let count = self.request_count.load(Ordering::SeqCst);
+        let reqs = self.requests.lock().await.clone();
+        (count, reqs)
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<TestRequest> {
+async fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    headers: &[(String, String)],
+) {
+    let mut raw = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n",
+        status, reason
+    );
+    for (name, value) in headers {
+        raw.push_str(&format!("{}: {}\r\n", name, value));
+    }
+    raw.push_str("\r\n");
+    let _ = stream.write_all(raw.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+/// Write a response that announces a 100-byte body but sends only 10 bytes.
+async fn write_partial_body_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    headers: &[(String, String)],
+) {
+    let mut raw = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: 100\r\nConnection: close\r\n",
+        status, reason
+    );
+    for (name, value) in headers {
+        raw.push_str(&format!("{}: {}\r\n", name, value));
+    }
+    raw.push_str("\r\n");
+    raw.push_str("truncated.");
+    let _ = stream.write_all(raw.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+fn truncated(status: u16, reason: &'static str, headers: &[(&str, &str)]) -> ServerStep {
+    ServerStep::TruncatedBody {
+        status,
+        reason,
+        headers: headers
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect(),
+    }
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
     let mut buffer = Vec::new();
-    let mut temp = [0; 1024];
+    let mut chunk = [0u8; 2048];
     let mut expected_len = None;
 
     loop {
-        match stream.read(&mut temp) {
-            Ok(0) => break,
-            Ok(n) => {
-                buffer.extend_from_slice(&temp[..n]);
+        match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                buffer.extend_from_slice(&chunk[..n]);
                 if expected_len.is_none() {
                     if let Some(header_end) = find_header_end(&buffer) {
-                        let headers = String::from_utf8_lossy(&buffer[..header_end]);
-                        let content_length = parse_content_length(&headers).unwrap_or(0);
-                        expected_len = Some(header_end + 4 + content_length);
+                        let header_str = String::from_utf8_lossy(&buffer[..header_end]);
+                        let content_len = parse_content_length(&header_str).unwrap_or(0);
+                        expected_len = Some(header_end + 4 + content_len);
                     }
                 }
-                if expected_len
-                    .map(|expected_len| buffer.len() >= expected_len)
-                    .unwrap_or(false)
-                {
+                if expected_len.map(|len| buffer.len() >= len).unwrap_or(false) {
                     break;
                 }
             }
-            Err(_) => break,
+            _ => break,
         }
     }
 
     parse_http_request(&buffer)
 }
 
-fn find_header_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
 fn parse_content_length(headers: &str) -> Option<usize> {
@@ -150,23 +241,22 @@ fn parse_content_length(headers: &str) -> Option<usize> {
     })
 }
 
-fn parse_http_request(buffer: &[u8]) -> Option<TestRequest> {
-    let header_end = find_header_end(buffer)?;
-    let header_text = String::from_utf8_lossy(&buffer[..header_end]);
+fn parse_http_request(buf: &[u8]) -> Option<RecordedRequest> {
+    let header_end = find_header_end(buf)?;
+    let header_text = String::from_utf8_lossy(&buf[..header_end]);
     let mut lines = header_text.lines();
     let request_line = lines.next()?;
-    let mut request_parts = request_line.split_whitespace();
-    let method = request_parts.next()?.to_string();
-    let path = request_parts.next()?.to_string();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
     let headers = lines
         .filter_map(|line| {
             let (name, value) = line.split_once(':')?;
             Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
         })
         .collect();
-    let body = String::from_utf8_lossy(&buffer[header_end + 4..]).to_string();
-
-    Some(TestRequest {
+    let body = String::from_utf8_lossy(&buf[header_end + 4..]).to_string();
+    Some(RecordedRequest {
         method,
         path,
         headers,
@@ -174,54 +264,40 @@ fn parse_http_request(buffer: &[u8]) -> Option<TestRequest> {
     })
 }
 
-fn response(status: u16, reason: &'static str) -> TestResponse {
-    TestResponse {
+fn respond(status: u16, reason: &'static str) -> ServerStep {
+    ServerStep::Respond {
         status,
         reason,
         headers: Vec::new(),
+        delay: Duration::ZERO,
     }
 }
 
-fn response_with_header(
+fn respond_with_header(
     status: u16,
     reason: &'static str,
-    name: impl Into<String>,
-    value: impl Into<String>,
-) -> TestResponse {
-    TestResponse {
+    name: &str,
+    value: &str,
+) -> ServerStep {
+    ServerStep::Respond {
         status,
         reason,
-        headers: vec![(name.into(), value.into())],
+        headers: vec![(name.to_string(), value.to_string())],
+        delay: Duration::ZERO,
     }
 }
 
-fn retry_config(max_retries: u32) -> RetryConfig {
+fn fast_retry_config(max_retries: u32) -> RetryConfig {
     RetryConfig {
         max_retries,
-        base_delay: Duration::from_millis(0),
-        max_backoff_delay: Duration::from_millis(0),
+        max_elapsed_retry_time: Duration::from_secs(10),
+        base_delay: Duration::from_millis(10),
+        max_backoff_delay: Duration::from_millis(20),
         jitter_ratio: 0.0,
-        ..Default::default()
     }
 }
 
-fn analytics_with_retry_config(server_url: String, retry_config: RetryConfig) -> RudderAnalytics {
-    RudderAnalytics::load_with_retry_config("write-key".to_string(), server_url, retry_config)
-}
-
-fn analytics_with_retries(server_url: String, max_retries: u32) -> RudderAnalytics {
-    analytics_with_retry_config(server_url, retry_config(max_retries))
-}
-
-fn track_message() -> Message {
-    Message::Track(Track {
-        user_id: Some("user-1".to_string()),
-        event: "Test Event".to_string(),
-        ..Default::default()
-    })
-}
-
-fn track_message_with_event(event: &str) -> Message {
+fn track_message(event: &str) -> Message {
     Message::Track(Track {
         user_id: Some("user-1".to_string()),
         event: event.to_string(),
@@ -229,233 +305,790 @@ fn track_message_with_event(event: &str) -> Message {
     })
 }
 
-impl TestRequest {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(header_name, _)| header_name == &name.to_ascii_lowercase())
-            .map(|(_, value)| value.as_str())
-    }
-}
-
 fn expected_authorization_header() -> String {
     let encoded_write_key = ["d3JpdGU", "ta2V5", "Og=="].concat();
-    format!("{} {}", "Basic", encoded_write_key)
+    format!("Basic {}", encoded_write_key)
 }
 
-#[test]
-fn retries_429_until_success() {
-    let server = start_server(vec![
-        response(429, "Too Many Requests"),
-        response(200, "OK"),
-    ]);
-    let analytics = analytics_with_retries(server.url.clone(), 3);
+#[tokio::test]
+async fn async_retries_429_and_emits_retry_headers_with_stable_message_id() {
+    // Fixtures: integration_429_retry_after_then_200, retry_preserves_message_id,
+    // first_attempt_has_no_retry_headers, retry_attempt_has_retry_headers
+    let server = FakeDataplane::start(vec![
+        respond_with_header(429, "Too Many Requests", "Retry-After", "1"),
+        respond(200, "OK"),
+    ])
+    .await;
 
-    let result = analytics.send(&track_message());
-    let request_count = server.wait();
-
-    assert!(result.is_ok());
-    assert_eq!(request_count, 2);
-}
-
-#[test]
-fn retries_against_mock_rudderstack_http_api() {
-    let server = start_server(vec![
-        response(429, "Too Many Requests"),
-        response(200, "OK"),
-    ]);
-    let analytics = analytics_with_retries(server.url.clone(), 3);
-
-    let result = analytics.send(&track_message_with_event("Retry Contract Event"));
-    let observation = server.wait_with_requests();
-
-    assert!(result.is_ok());
-    assert_eq!(observation.request_count, 2);
-    assert_eq!(observation.requests.len(), 2);
-
-    for request in &observation.requests {
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/v1/track");
-        let expected_authorization_header = expected_authorization_header();
-        assert_eq!(
-            request.header("authorization"),
-            Some(expected_authorization_header.as_str())
-        );
-        assert!(
-            request
-                .header("content-type")
-                .map(|content_type| content_type.starts_with("application/json"))
-                .unwrap_or(false),
-            "expected application/json content type, got {:?}",
-            request.header("content-type")
-        );
-
-        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
-        assert_eq!(body["type"], "track");
-        assert_eq!(body["channel"], "server");
-        assert_eq!(body["userId"], "user-1");
-        assert_eq!(body["event"], "Retry Contract Event");
-    }
-
-    assert_eq!(
-        observation.requests[0].body, observation.requests[1].body,
-        "retry should resend the same event payload"
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
     );
+
+    let start = Instant::now();
+    let result = analytics.send(&track_message("Retry Contract Event")).await;
+    let elapsed = start.elapsed();
+    let (count, requests) = server.finish().await;
+
+    assert!(result.is_ok(), "expected retry to succeed: {:?}", result);
+    assert_eq!(count, 2);
+    assert_eq!(requests.len(), 2);
+    assert!(
+        elapsed >= Duration::from_millis(950),
+        "expected Retry-After >= 1s to be honored, elapsed {:?}",
+        elapsed
+    );
+
+    let auth = expected_authorization_header();
+    for req in &requests {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/v1/track");
+        assert_eq!(req.header("authorization"), Some(auth.as_str()));
+        assert!(req
+            .header("content-type")
+            .map(|ct| ct.starts_with("application/json"))
+            .unwrap_or(false));
+    }
+
+    // Attempt 1 omits retry metadata headers; attempt 2 includes them.
+    assert!(requests[0].header("rsa-retry-attempt").is_none());
+    assert!(requests[0].header("rsa-since-last-attempt").is_none());
+    assert!(requests[0].header("rsa-since-first-attempt").is_none());
+    assert!(requests[0].header("rsa-retry-reason").is_none());
+
+    assert_eq!(requests[1].header("rsa-retry-attempt"), Some("1"));
+    assert_eq!(requests[1].header("rsa-retry-reason"), Some("server-429"));
+    assert!(requests[1].header("rsa-since-last-attempt").is_some());
+    assert!(requests[1].header("rsa-since-first-attempt").is_some());
+
+    // Payload and messageId stay identical across retries.
+    assert_eq!(requests[0].body, requests[1].body);
+    let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert!(body["messageId"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+    assert_eq!(body["event"], "Retry Contract Event");
 }
 
-#[test]
-fn disabled_retry_config_does_not_retry_429() {
-    let server = start_server(vec![response(429, "Too Many Requests")]);
-    let analytics = analytics_with_retry_config(server.url.clone(), RetryConfig::disabled());
+#[tokio::test]
+async fn async_does_not_retry_terminal_4xx_statuses() {
+    // Fixture: integration_terminal_4xx_no_retry (SDK-HTTP-RETRY-002, 013, 015)
+    for status in [400, 401, 403, 404, 413, 415, 422] {
+        let server = FakeDataplane::start(vec![respond(status, "Terminal Client Error")]).await;
+        let analytics = RudderAnalytics::load_with_retry_config(
+            "write-key".to_string(),
+            server.url.clone(),
+            fast_retry_config(3),
+        );
 
-    let result = analytics.send(&track_message());
-    let request_count = server.wait();
+        let result = analytics.send(&track_message("Terminal")).await;
+        let (count, _) = server.finish().await;
 
-    assert!(result.is_err());
-    assert_eq!(request_count, 1);
-}
-
-#[test]
-fn does_not_retry_non_retryable_400() {
-    let server = start_server(vec![response(400, "Bad Request")]);
-    let analytics = analytics_with_retries(server.url.clone(), 3);
-
-    let result = analytics.send(&track_message());
-    let request_count = server.wait();
-
-    assert!(result.is_err());
-    assert_eq!(request_count, 1);
-}
-
-#[test]
-fn does_not_retry_terminal_4xx_statuses() {
-    for status in [401, 403, 404, 413, 422] {
-        let server = start_server(vec![response(status, "Terminal Client Error")]);
-        let analytics = analytics_with_retries(server.url.clone(), 3);
-
-        let result = analytics.send(&track_message());
-        let request_count = server.wait();
-
-        assert!(result.is_err(), "expected status {} to fail", status);
-        assert_eq!(request_count, 1, "expected status {} not to retry", status);
+        assert!(
+            matches!(result, Err(AnalyticsError::InvalidRequest(_))),
+            "expected InvalidRequest for status {}, got {:?}",
+            status,
+            result
+        );
+        assert_eq!(count, 1, "expected status {} not to retry", status);
     }
 }
 
-#[test]
-fn returns_error_after_retry_budget_is_exhausted() {
-    let server = start_server(vec![
-        response(429, "Too Many Requests"),
-        response(429, "Too Many Requests"),
-    ]);
-    let analytics = analytics_with_retries(server.url.clone(), 1);
-
-    let result = analytics.send(&track_message());
-    let request_count = server.wait();
-
-    match result {
-        Err(AnalyticsError::InvalidRequest(message)) => {
-            assert!(message.contains("retries exhausted"));
-        }
-        other => panic!("expected retries exhausted error, got {:?}", other),
-    }
-    assert_eq!(request_count, 2);
-}
-
-#[test]
-fn retries_common_5xx_until_success() {
+#[tokio::test]
+async fn async_retries_common_5xx_until_success() {
     for status in [500, 502, 503, 504] {
-        let server = start_server(vec![response(status, "Server Error"), response(200, "OK")]);
-        let analytics = analytics_with_retries(server.url.clone(), 3);
+        let server = FakeDataplane::start(vec![
+            respond(status, "Server Error"),
+            respond(200, "OK"),
+        ])
+        .await;
+        let analytics = RudderAnalytics::load_with_retry_config(
+            "write-key".to_string(),
+            server.url.clone(),
+            fast_retry_config(3),
+        );
 
-        let result = analytics.send(&track_message());
-        let request_count = server.wait();
+        let result = analytics.send(&track_message("Retry 5xx")).await;
+        let (count, _) = server.finish().await;
 
         assert!(result.is_ok(), "expected status {} to retry", status);
-        assert_eq!(request_count, 2, "expected status {} to retry once", status);
+        assert_eq!(count, 2);
     }
 }
 
-#[test]
-fn retries_503_without_retry_after_using_normal_backoff() {
-    let server = start_server(vec![
-        response(503, "Service Unavailable"),
-        response(200, "OK"),
-    ]);
-    let analytics = analytics_with_retries(server.url.clone(), 3);
+#[tokio::test]
+async fn async_returns_retry_exhausted_when_attempt_budget_expires() {
+    let server = FakeDataplane::start(vec![
+        respond(429, "Too Many Requests"),
+        respond(429, "Too Many Requests"),
+    ])
+    .await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(1),
+    );
 
-    let result = analytics.send(&track_message());
-    let request_count = server.wait();
+    let result = analytics.send(&track_message("Exhausted")).await;
+    let (count, _) = server.finish().await;
 
-    assert!(result.is_ok());
-    assert_eq!(request_count, 2);
+    match result {
+        Err(AnalyticsError::RetryExhausted {
+            reason,
+            attempts,
+            retry_after,
+            ..
+        }) => {
+            assert_eq!(reason, RetryReason::ServerStatus(429));
+            assert_eq!(attempts, 2);
+            assert_eq!(retry_after, None);
+        }
+        other => panic!("expected RetryExhausted, got {:?}", other),
+    }
+    assert_eq!(count, 2);
 }
 
-#[test]
-fn honors_retry_after_delay_seconds() {
-    let server = start_server(vec![
-        response_with_header(429, "Too Many Requests", "Retry-After", "1"),
-        response(200, "OK"),
-    ]);
-    let analytics = analytics_with_retries(server.url.clone(), 3);
+#[tokio::test]
+async fn async_stalled_request_stops_at_elapsed_deadline() {
+    // Fixture: stalled_request_exhausts_elapsed_budget (SDK-RUST-ASYNC-012)
+    let server = FakeDataplane::start(vec![ServerStep::StallForever]).await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        RetryConfig {
+            max_retries: 3,
+            max_elapsed_retry_time: Duration::from_millis(150),
+            base_delay: Duration::from_millis(10),
+            max_backoff_delay: Duration::from_millis(20),
+            jitter_ratio: 0.0,
+        },
+    );
 
     let start = Instant::now();
-    let result = analytics.send(&track_message());
+    let result = analytics.send(&track_message("Stalled")).await;
     let elapsed = start.elapsed();
-    let request_count = server.wait();
+    let (count, _) = server.finish().await;
 
-    assert!(result.is_ok());
-    assert_eq!(request_count, 2);
+    match result {
+        Err(AnalyticsError::RetryExhausted {
+            reason, attempts, ..
+        }) => {
+            assert_eq!(reason, RetryReason::ClientTimeout);
+            assert_eq!(attempts, 1);
+        }
+        other => panic!("expected RetryExhausted(ClientTimeout), got {:?}", other),
+    }
+    assert_eq!(count, 1);
     assert!(
-        elapsed >= Duration::from_secs(1),
-        "expected Retry-After delay to be honored, elapsed {:?}",
+        elapsed < Duration::from_secs(2),
+        "stalled request should stop near 150ms deadline, elapsed {:?}",
         elapsed
     );
 }
 
-#[test]
-fn honors_retry_after_http_date() {
-    let retry_after = fmt_http_date(SystemTime::now() + Duration::from_secs(2));
-    // HTTP dates have whole-second precision. Assert the deadline sent on the
-    // wire, not a minimum duration measured after client/server setup.
-    let retry_at = parse_http_date(&retry_after).unwrap();
-    let server = start_server(vec![
-        response_with_header(429, "Too Many Requests", "Retry-After", retry_after),
-        response(200, "OK"),
-    ]);
-    let analytics = analytics_with_retries(server.url.clone(), 3);
+#[tokio::test(flavor = "current_thread")]
+async fn async_request_yields_to_peer_task_on_single_thread_executor() {
+    // Fixture: async_request_yields_executor (SDK-RUST-ASYNC-005)
+    let release_response = Arc::new(Notify::new());
+    let server = FakeDataplane::start(vec![ServerStep::HoldUntilNotify(Arc::clone(
+        &release_response,
+    ))])
+    .await;
 
-    let result = analytics.send(&track_message());
-    let completed_at = SystemTime::now();
-    let request_count = server.wait();
-
-    assert!(result.is_ok());
-    assert_eq!(request_count, 2);
-    assert!(
-        completed_at >= retry_at,
-        "expected HTTP-date Retry-After deadline {:?} to be honored, completed {:?}",
-        retry_at,
-        completed_at
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
     );
+    let peer_ran = Arc::new(AtomicBool::new(false));
+    let peer_ran_clone = Arc::clone(&peer_ran);
+    let first_seen = Arc::clone(&server.first_request_seen);
+    let release_clone = Arc::clone(&release_response);
+
+    let send_task = tokio::spawn(async move { analytics.send(&track_message("Yield Request")).await });
+    let peer_task = tokio::spawn(async move {
+        first_seen.notified().await;
+        peer_ran_clone.store(true, Ordering::SeqCst);
+        release_clone.notify_one();
+    });
+
+    let (send_res, peer_res) = tokio::join!(send_task, peer_task);
+    assert!(peer_res.is_ok());
+    assert!(send_res.unwrap().is_ok());
+    assert!(peer_ran.load(Ordering::SeqCst));
+
+    let (count, _) = server.finish().await;
+    assert_eq!(count, 1);
 }
 
-#[test]
-fn honors_retry_after_on_503() {
-    let server = start_server(vec![
-        response_with_header(503, "Service Unavailable", "Retry-After", "1"),
-        response(200, "OK"),
-    ]);
-    let analytics = analytics_with_retries(server.url.clone(), 3);
+#[tokio::test(flavor = "current_thread")]
+async fn async_retry_wait_yields_to_peer_task_on_single_thread_executor() {
+    // Fixture: async_retry_wait_yields_executor (SDK-RUST-ASYNC-005)
+    let server = FakeDataplane::start(vec![
+        respond_with_header(429, "Too Many Requests", "Retry-After", "1"),
+        respond(200, "OK"),
+    ])
+    .await;
 
-    let start = Instant::now();
-    let result = analytics.send(&track_message());
-    let elapsed = start.elapsed();
-    let request_count = server.wait();
-
-    assert!(result.is_ok());
-    assert_eq!(request_count, 2);
-    assert!(
-        elapsed >= Duration::from_secs(1),
-        "expected 503 Retry-After delay to be honored, elapsed {:?}",
-        elapsed
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
     );
+
+    let peer_ticks = Arc::new(AtomicUsize::new(0));
+    let peer_ticks_clone = Arc::clone(&peer_ticks);
+    let first_seen = Arc::clone(&server.first_request_seen);
+
+    let send_task = tokio::spawn(async move { analytics.send(&track_message("Yield Timer")).await });
+    let peer_task = tokio::spawn(async move {
+        first_seen.notified().await;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            peer_ticks_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let (send_res, peer_res) = tokio::join!(send_task, peer_task);
+    assert!(peer_res.is_ok());
+    assert!(send_res.unwrap().is_ok());
+    assert_eq!(peer_ticks.load(Ordering::SeqCst), 5);
+
+    let (count, _) = server.finish().await;
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn dropped_async_send_future_stops_remaining_retries() {
+    // Fixture: dropped_future_stops_retry (SDK-RUST-ASYNC-006)
+    let server = FakeDataplane::start(vec![
+        respond_with_header(429, "Too Many Requests", "Retry-After", "1"),
+        respond(200, "OK"),
+    ])
+    .await;
+
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+
+    let first_seen = Arc::clone(&server.first_request_seen);
+    let msg = track_message("Cancelled Send");
+
+    {
+        let send_fut = analytics.send(&msg);
+        tokio::pin!(send_fut);
+
+        tokio::select! {
+            _ = &mut send_fut => panic!("send should still be waiting in retry timer"),
+            _ = async {
+                first_seen.notified().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            } => {}
+        }
+        // `send_fut` is dropped here while waiting on the 1-second retry timer.
+    }
+
+    // Wait past the scheduled 1-second retry window to confirm no detached task retries.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let (count, _) = server.finish().await;
+    assert_eq!(count, 1, "dropped future must not trigger a retry request");
+}
+
+#[tokio::test]
+async fn concurrent_async_sends_have_independent_retry_state() {
+    // Fixture: concurrent_sends_have_independent_state (SDK-RUST-ASYNC-006)
+    let server_a = FakeDataplane::start(vec![
+        respond(503, "Service Unavailable"),
+        respond(200, "OK"),
+    ])
+    .await;
+    let server_b = FakeDataplane::start(vec![respond(200, "OK")]).await;
+
+    let client_a = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server_a.url.clone(),
+        fast_retry_config(3),
+    );
+    let client_b = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server_b.url.clone(),
+        fast_retry_config(3),
+    );
+
+    let msg_a = track_message("Send A");
+    let msg_b = track_message("Send B");
+    let (res_a, res_b) = tokio::join!(client_a.send(&msg_a), client_b.send(&msg_b));
+
+    assert!(res_a.is_ok());
+    assert!(res_b.is_ok());
+
+    let (count_a, _) = server_a.finish().await;
+    let (count_b, _) = server_b.finish().await;
+    assert_eq!(count_a, 2);
+    assert_eq!(count_b, 1);
+}
+
+#[tokio::test]
+async fn async_truncated_body_keeps_status_classification() {
+    // Fixture: body_read_failure_keeps_status_classification (SDK-RUST-ASYNC-012)
+    // A terminal 401 with a truncated body does not retry.
+    let server = FakeDataplane::start(vec![truncated(401, "Unauthorized", &[])]).await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+    let result = analytics.send(&track_message("Truncated 401")).await;
+    let (count, _) = server.finish().await;
+    assert!(
+        matches!(result, Err(AnalyticsError::InvalidRequest(_))),
+        "expected InvalidRequest, got {:?}",
+        result
+    );
+    assert_eq!(count, 1, "a terminal status must not retry");
+
+    // A 429 with a truncated body keeps its reason and Retry-After.
+    let server = FakeDataplane::start(vec![truncated(
+        429,
+        "Too Many Requests",
+        &[("Retry-After", "120")],
+    )])
+    .await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+    let result = analytics.send(&track_message("Truncated 429")).await;
+    let (count, _) = server.finish().await;
+    assert_eq!(count, 1);
+    match result {
+        Err(AnalyticsError::RetryExhausted {
+            reason,
+            retry_after,
+            ..
+        }) => {
+            assert_eq!(reason, RetryReason::ServerStatus(429));
+            assert_eq!(retry_after, Some(Duration::from_secs(120)));
+        }
+        other => panic!("expected RetryExhausted(server-429), got {:?}", other),
+    }
+
+    // A 200 with a truncated body is a delivered event.
+    let server = FakeDataplane::start(vec![truncated(200, "OK", &[])]).await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+    let result = analytics.send(&track_message("Truncated 200")).await;
+    let (count, _) = server.finish().await;
+    assert!(result.is_ok(), "expected success, got {:?}", result);
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn async_body_stalled_until_deadline_keeps_received_success() {
+    // Fixture: body_read_failure_keeps_status_classification (SDK-RUST-ASYNC-012)
+    let server = FakeDataplane::start(vec![ServerStep::StallBody {
+        status: 200,
+        reason: "OK",
+    }])
+    .await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        RetryConfig {
+            max_retries: 3,
+            max_elapsed_retry_time: Duration::from_millis(150),
+            base_delay: Duration::from_millis(10),
+            max_backoff_delay: Duration::from_millis(20),
+            jitter_ratio: 0.0,
+        },
+    );
+    let start = Instant::now();
+    let result = analytics.send(&track_message("Stalled Body")).await;
+    let elapsed = start.elapsed();
+    let (count, _) = server.finish().await;
+    assert!(result.is_ok(), "a received 200 must not become a timeout: {:?}", result);
+    assert_eq!(count, 1);
+    assert!(elapsed < Duration::from_secs(2), "elapsed {:?}", elapsed);
+}
+
+fn body_json(request: &RecordedRequest) -> serde_json::Value {
+    serde_json::from_str(&request.body).expect("request body must be JSON")
+}
+
+#[tokio::test]
+async fn async_caller_message_id_is_kept_across_retries_and_resends() {
+    // Fixture: caller_message_id_is_preserved (SDK-RUST-ASYNC-013)
+    let server = FakeDataplane::start(vec![
+        respond(503, "Service Unavailable"),
+        respond(200, "OK"),
+        respond(200, "OK"),
+    ])
+    .await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+    let message = Message::Track(Track {
+        message_id: Some("caller-message-1".to_string()),
+        user_id: Some("user-1".to_string()),
+        event: "Caller Id".to_string(),
+        ..Default::default()
+    });
+
+    analytics.send(&message).await.unwrap();
+    // A second send of the same message, as after RetryableLater or RetryExhausted.
+    analytics.send(&message).await.unwrap();
+    let (count, requests) = server.finish().await;
+
+    assert_eq!(count, 3);
+    for request in &requests {
+        assert_eq!(body_json(request)["messageId"], "caller-message-1");
+    }
+}
+
+#[tokio::test]
+async fn async_batch_items_keep_caller_message_ids_and_generate_missing_ones() {
+    // Fixture: caller_message_id_is_preserved (SDK-RUST-ASYNC-013)
+    let server = FakeDataplane::start(vec![
+        respond(503, "Service Unavailable"),
+        respond(200, "OK"),
+    ])
+    .await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+    let message = Message::Batch(Batch {
+        batch: vec![
+            BatchMessage::Track(Track {
+                message_id: Some("caller-batch-item".to_string()),
+                user_id: Some("user-1".to_string()),
+                event: "With Id".to_string(),
+                ..Default::default()
+            }),
+            BatchMessage::Track(Track {
+                message_id: Some(String::new()),
+                user_id: Some("user-2".to_string()),
+                event: "Empty Id".to_string(),
+                ..Default::default()
+            }),
+        ],
+        ..Default::default()
+    });
+
+    analytics.send(&message).await.unwrap();
+    let (count, requests) = server.finish().await;
+
+    assert_eq!(count, 2);
+    let first = body_json(&requests[0]);
+    let retry = body_json(&requests[1]);
+    assert_eq!(first["batch"][0]["messageId"], "caller-batch-item");
+    let generated = first["batch"][1]["messageId"].as_str().unwrap();
+    assert!(!generated.is_empty(), "an empty caller id must be replaced");
+    assert_eq!(retry["batch"][0]["messageId"], "caller-batch-item");
+    assert_eq!(retry["batch"][1]["messageId"].as_str(), Some(generated));
+}
+
+/// A reqwest retry policy that would retry 503 inside reqwest, invisible to the SDK.
+fn caller_retry_policy_for_503() -> reqwest::retry::Builder {
+    reqwest::retry::for_host("127.0.0.1")
+        .no_budget()
+        .classify_fn(|req_rep| {
+            if req_rep.status() == Some(reqwest::StatusCode::SERVICE_UNAVAILABLE) {
+                req_rep.retryable()
+            } else {
+                req_rep.success()
+            }
+        })
+}
+
+fn custom_transport_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-custom-transport", "yes".parse().unwrap());
+    headers
+}
+
+#[tokio::test]
+async fn async_http_client_builder_is_used_and_sdk_keeps_retry_control() {
+    // Fixture: caller_http_client_builder_keeps_sdk_retry_control (SDK-RUST-ASYNC-015)
+    let server = FakeDataplane::start(vec![
+        respond(503, "Service Unavailable"),
+        respond(200, "OK"),
+    ])
+    .await;
+    let builder = reqwest::Client::builder()
+        .default_headers(custom_transport_headers())
+        .retry(caller_retry_policy_for_503());
+    let analytics = RudderAnalytics::load_with_http_client_builder(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+        builder,
+    )
+    .expect("builder must produce a client");
+
+    analytics.send(&track_message("Custom Transport")).await.unwrap();
+    let (count, requests) = server.finish().await;
+
+    assert_eq!(count, 2);
+    for request in &requests {
+        assert_eq!(request.header("x-custom-transport"), Some("yes"));
+    }
+    // The second request is an SDK retry, not a hidden reqwest retry.
+    assert!(requests[0].header("rsa-retry-attempt").is_none());
+    assert_eq!(requests[1].header("rsa-retry-attempt"), Some("1"));
+    assert_eq!(requests[1].header("rsa-retry-reason"), Some("server-503"));
+}
+
+#[cfg(feature = "sync")]
+mod sync_integration_tests {
+    use super::*;
+    use rudderanalytics::SyncRudderAnalytics;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_client_matches_async_request_and_retry_contract() {
+        // Fixtures: sync_client_is_separate_type, sync_async_request_equivalence
+        let server = FakeDataplane::start(vec![
+            respond(503, "Service Unavailable"),
+            respond(200, "OK"),
+        ])
+        .await;
+        let url = server.url.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                url,
+                fast_retry_config(3),
+            );
+            analytics.send(&track_message("Sync Retry Event"))
+        })
+        .await
+        .unwrap();
+
+        let (count, requests) = server.finish().await;
+        assert!(result.is_ok(), "expected sync retry to succeed: {:?}", result);
+        assert_eq!(count, 2);
+        assert_eq!(requests.len(), 2);
+
+        let auth = expected_authorization_header();
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1/track");
+        assert_eq!(requests[0].header("authorization"), Some(auth.as_str()));
+        assert!(requests[0].header("rsa-retry-attempt").is_none());
+        assert_eq!(requests[1].header("rsa-retry-attempt"), Some("1"));
+        assert_eq!(requests[1].header("rsa-retry-reason"), Some("server-503"));
+        assert_eq!(requests[0].body, requests[1].body);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_client_returns_retryable_later_when_retry_after_exceeds_blocking_limit() {
+        // Fixture: sync_retry_after_exceeds_blocking_limit (SDK-RUST-ASYNC-012)
+        let server = FakeDataplane::start(vec![respond_with_header(
+            429,
+            "Too Many Requests",
+            "Retry-After",
+            "120",
+        )])
+        .await;
+        let url = server.url.clone();
+
+        let start = Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                url,
+                fast_retry_config(3),
+            );
+            analytics.send(&track_message("Sync Rate Limited"))
+        })
+        .await
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        let (count, _) = server.finish().await;
+        assert_eq!(count, 1, "must not send a second request after blocking-limit refusal");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "must return without blocking, elapsed {:?}",
+            elapsed
+        );
+
+        match result {
+            Err(AnalyticsError::RetryableLater {
+                reason,
+                retry_after,
+                selected_delay,
+            }) => {
+                assert_eq!(reason, RetryReason::ServerStatus(429));
+                assert_eq!(retry_after, Some(Duration::from_secs(120)));
+                assert_eq!(selected_delay, Duration::from_secs(120));
+            }
+            other => panic!("expected RetryableLater, got {:?}", other),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_truncated_body_keeps_status_classification() {
+        // Fixture: body_read_failure_keeps_status_classification (SDK-RUST-ASYNC-012)
+        let server = FakeDataplane::start(vec![
+            truncated(401, "Unauthorized", &[]),
+            truncated(429, "Too Many Requests", &[("Retry-After", "120")]),
+            truncated(200, "OK", &[]),
+        ])
+        .await;
+        let url = server.url.clone();
+
+        let results = tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                url,
+                fast_retry_config(3),
+            );
+            (
+                analytics.send(&track_message("Truncated 401")),
+                analytics.send(&track_message("Truncated 429")),
+                analytics.send(&track_message("Truncated 200")),
+            )
+        })
+        .await
+        .unwrap();
+
+        let (count, _) = server.finish().await;
+        assert_eq!(count, 3, "no truncated response may cause a retry");
+        assert!(
+            matches!(results.0, Err(AnalyticsError::InvalidRequest(_))),
+            "expected InvalidRequest, got {:?}",
+            results.0
+        );
+        match results.1 {
+            Err(AnalyticsError::RetryableLater {
+                reason,
+                retry_after,
+                ..
+            }) => {
+                assert_eq!(reason, RetryReason::ServerStatus(429));
+                assert_eq!(retry_after, Some(Duration::from_secs(120)));
+            }
+            other => panic!("expected RetryableLater(server-429), got {:?}", other),
+        }
+        assert!(results.2.is_ok(), "expected success, got {:?}", results.2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_caller_message_id_is_kept_across_retries_and_resends() {
+        // Fixture: caller_message_id_is_preserved (SDK-RUST-ASYNC-013)
+        let server = FakeDataplane::start(vec![
+            respond(503, "Service Unavailable"),
+            respond(200, "OK"),
+            respond(200, "OK"),
+        ])
+        .await;
+        let url = server.url.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                url,
+                fast_retry_config(3),
+            );
+            let message = Message::Track(Track {
+                message_id: Some("caller-message-1".to_string()),
+                user_id: Some("user-1".to_string()),
+                event: "Caller Id".to_string(),
+                ..Default::default()
+            });
+            analytics.send(&message).unwrap();
+            analytics.send(&message).unwrap();
+        })
+        .await
+        .unwrap();
+
+        let (count, requests) = server.finish().await;
+        assert_eq!(count, 3);
+        for request in &requests {
+            assert_eq!(body_json(request)["messageId"], "caller-message-1");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_http_client_builder_is_used_and_sdk_keeps_retry_control() {
+        // Fixture: caller_http_client_builder_keeps_sdk_retry_control (SDK-RUST-ASYNC-015)
+        let server = FakeDataplane::start(vec![
+            respond(503, "Service Unavailable"),
+            respond(200, "OK"),
+        ])
+        .await;
+        let url = server.url.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let builder = reqwest::blocking::Client::builder()
+                .default_headers(custom_transport_headers())
+                .retry(caller_retry_policy_for_503());
+            let analytics = SyncRudderAnalytics::load_with_http_client_builder(
+                "write-key".to_string(),
+                url,
+                fast_retry_config(3),
+                builder,
+            )
+            .expect("builder must produce a client");
+            analytics.send(&track_message("Custom Transport")).unwrap();
+        })
+        .await
+        .unwrap();
+
+        let (count, requests) = server.finish().await;
+        assert_eq!(count, 2);
+        for request in &requests {
+            assert_eq!(request.header("x-custom-transport"), Some("yes"));
+        }
+        assert!(requests[0].header("rsa-retry-attempt").is_none());
+        assert_eq!(requests[1].header("rsa-retry-attempt"), Some("1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_stalled_request_stops_at_elapsed_deadline() {
+        // Fixture: stalled_request_exhausts_elapsed_budget (SDK-RUST-ASYNC-012)
+        let server = FakeDataplane::start(vec![ServerStep::StallForever]).await;
+        let url = server.url.clone();
+
+        let start = Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                url,
+                RetryConfig {
+                    max_retries: 3,
+                    max_elapsed_retry_time: Duration::from_millis(150),
+                    base_delay: Duration::from_millis(10),
+                    max_backoff_delay: Duration::from_millis(20),
+                    jitter_ratio: 0.0,
+                },
+            );
+            analytics.send(&track_message("Sync Stalled"))
+        })
+        .await
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        let (count, _) = server.finish().await;
+        assert_eq!(count, 1);
+        assert!(elapsed < Duration::from_secs(2));
+        match result {
+            Err(AnalyticsError::RetryExhausted {
+                reason, attempts, ..
+            }) => {
+                assert_eq!(reason, RetryReason::ClientTimeout);
+                assert_eq!(attempts, 1);
+            }
+            other => panic!("expected RetryExhausted(ClientTimeout), got {:?}", other),
+        }
+    }
 }

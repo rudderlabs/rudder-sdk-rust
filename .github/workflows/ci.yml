@@ -16,7 +16,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        features: [default-tls, rustls-tls, "default-tls,cli", "rustls-tls,cli"]
+        features:
+          - default-tls
+          - rustls-tls
+          - "default-tls,sync"
+          - "rustls-tls,sync"
+          - "default-tls,cli"
+          - "rustls-tls,cli"
+          - "default-tls,rustls-tls,sync"
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
@@ -33,6 +40,46 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked --no-default-features --features "${{ matrix.features }}"
+
+      - name: Check TLS dependency graph
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: |
+          has_dep() {
+            cargo tree --locked --no-default-features --features "$FEATURES" -e normal -i "$1" >/dev/null 2>&1
+          }
+          case ",$FEATURES," in
+            *,rustls-tls,*) has_dep rustls || { echo "rustls-tls build must compile rustls"; exit 1; } ;;
+            *) if has_dep rustls; then echo "build without rustls-tls must not compile rustls"; exit 1; fi ;;
+          esac
+          case ",$FEATURES," in
+            *,default-tls,*) ;;
+            *) if has_dep native-tls; then echo "build without default-tls must not compile native-tls"; exit 1; fi ;;
+          esac
+
+  msrv:
+    name: Minimum supported Rust version (1.85)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features: [default-tls, "rustls-tls,sync,cli"]
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: audit
+
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.85
+        run: rustup toolchain install 1.85.0 --profile minimal
+
+      - name: Build library and binary with Rust 1.85
+        run: cargo +1.85.0 build --locked --no-default-features --features "${{ matrix.features }}"
 
   release-workflow-tests:
     name: Release workflow tests

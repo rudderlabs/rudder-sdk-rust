@@ -45,8 +45,11 @@ jobs:
         env:
           FEATURES: ${{ matrix.features }}
         run: |
+          # Check the printed tree, not only the exit status. When a package is in the
+          # lockfile resolve but no normal edge reaches it (for example through a
+          # dev-dependency), cargo tree prints nothing and still exits 0.
           has_dep() {
-            cargo tree --locked --no-default-features --features "$FEATURES" -e normal -i "$1" >/dev/null 2>&1
+            cargo tree --locked --no-default-features --features "$FEATURES" -e normal -i "$1" 2>/dev/null | grep -q .
           }
           case ",$FEATURES," in
             *,rustls-tls,*) has_dep rustls || { echo "rustls-tls build must compile rustls"; exit 1; } ;;

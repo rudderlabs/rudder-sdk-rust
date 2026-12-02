@@ -222,18 +222,22 @@ impl RudderAnalytics {
             .json(rudder_message);
 
         let deadline = tokio::time::Instant::now() + remaining;
-        let response = tokio::time::timeout_at(deadline, request.send())
+        let mut response = tokio::time::timeout_at(deadline, request.send())
             .await
             .map_err(|_| PostError::DeadlineTimeout)?
             .map_err(PostError::Reqwest)?;
         let status = response.status();
         let headers = response.headers().clone();
 
-        // The status line and headers decide the outcome. Drain the body inside
-        // the same deadline, but a body-read failure or a deadline during the
-        // body read must not turn a received status into a transport failure.
-        match tokio::time::timeout_at(deadline, response.bytes()).await {
-            Ok(Ok(_)) => {}
+        // The status line and headers decide the outcome. Drain the body in chunks
+        // inside the same deadline, so large responses are not buffered in memory
+        // and a body-read failure or deadline does not replace the received status.
+        let drain_body = async {
+            while response.chunk().await?.is_some() {}
+            Ok::<(), reqwest::Error>(())
+        };
+        match tokio::time::timeout_at(deadline, drain_body).await {
+            Ok(Ok(())) => {}
             Ok(Err(err)) => debug!(
                 "ignoring response body read failure after status {}: {}",
                 status, err
@@ -394,7 +398,7 @@ impl SyncRudderAnalytics {
         remaining: Duration,
     ) -> Result<(reqwest::StatusCode, HeaderMap), reqwest::Error> {
         let url = format!("{}{}", self.data_plane_url, path);
-        let response = self
+        let mut response = self
             .client
             .post(&url)
             .basic_auth(&self.write_key, Some(""))
@@ -405,10 +409,10 @@ impl SyncRudderAnalytics {
         let status = response.status();
         let headers = response.headers().clone();
 
-        // The status line and headers decide the outcome. The request timeout
-        // still bounds the body read, but a body-read failure must not turn a
-        // received status into a transport failure.
-        if let Err(err) = response.bytes() {
+        // The status line and headers decide the outcome. Drain the body in chunks
+        // under the request timeout so large responses are not buffered in memory
+        // and a body-read failure does not replace the received status.
+        if let Err(err) = std::io::copy(&mut response, &mut std::io::sink()) {
             debug!(
                 "ignoring response body read failure after status {}: {}",
                 status, err

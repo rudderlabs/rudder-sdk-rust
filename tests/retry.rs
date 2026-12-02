@@ -31,6 +31,15 @@ enum ServerStep {
         status: u16,
         reason: &'static str,
     },
+    /// Stream a multi-chunk response body and record how many body bytes the client read.
+    StreamBody {
+        status: u16,
+        reason: &'static str,
+        chunk_size: usize,
+        chunk_count: usize,
+        chunk_delay: Duration,
+        bytes_written: Arc<AtomicUsize>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +132,25 @@ impl FakeDataplane {
                                     write_partial_body_response(&mut stream, status, reason, &[]).await;
                                     tokio::time::sleep(Duration::from_secs(60)).await;
                                 }
+                                ServerStep::StreamBody {
+                                    status,
+                                    reason,
+                                    chunk_size,
+                                    chunk_count,
+                                    chunk_delay,
+                                    bytes_written,
+                                } => {
+                                    write_streamed_body_response(
+                                        &mut stream,
+                                        status,
+                                        reason,
+                                        chunk_size,
+                                        chunk_count,
+                                        chunk_delay,
+                                        &bytes_written,
+                                    )
+                                    .await;
+                                }
                             }
                         });
                     }
@@ -185,6 +213,38 @@ async fn write_partial_body_response(
     raw.push_str("truncated.");
     let _ = stream.write_all(raw.as_bytes()).await;
     let _ = stream.flush().await;
+}
+
+async fn write_streamed_body_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    chunk_size: usize,
+    chunk_count: usize,
+    chunk_delay: Duration,
+    bytes_written: &AtomicUsize,
+) {
+    let total_len = chunk_size * chunk_count;
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status, reason, total_len
+    );
+    if stream.write_all(header.as_bytes()).await.is_err() {
+        return;
+    }
+    let chunk = vec![b'x'; chunk_size];
+    for _ in 0..chunk_count {
+        if chunk_delay > Duration::ZERO {
+            tokio::time::sleep(chunk_delay).await;
+        }
+        if stream.write_all(&chunk).await.is_err() {
+            return;
+        }
+        if stream.flush().await.is_err() {
+            return;
+        }
+        bytes_written.fetch_add(chunk.len(), Ordering::SeqCst);
+    }
 }
 
 fn truncated(status: u16, reason: &'static str, headers: &[(&str, &str)]) -> ServerStep {
@@ -716,6 +776,68 @@ async fn async_body_stalled_until_deadline_keeps_received_success() {
     assert!(elapsed < Duration::from_secs(2), "elapsed {:?}", elapsed);
 }
 
+#[tokio::test]
+async fn async_drains_multi_mib_response_body_in_chunks_and_bounds_slow_body_by_deadline() {
+    let bytes_written = Arc::new(AtomicUsize::new(0));
+    let total_bytes = 8 * 1024 * 1024;
+    let server = FakeDataplane::start(vec![ServerStep::StreamBody {
+        status: 200,
+        reason: "OK",
+        chunk_size: 64 * 1024,
+        chunk_count: 128,
+        chunk_delay: Duration::ZERO,
+        bytes_written: Arc::clone(&bytes_written),
+    }])
+    .await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+
+    let result = analytics.send(&track_message("Large Async Body")).await;
+    let (count, _) = server.finish().await;
+    assert!(result.is_ok(), "expected success, got {:?}", result);
+    assert_eq!(count, 1);
+    assert_eq!(bytes_written.load(Ordering::SeqCst), total_bytes);
+
+    // A slow multi-chunk body must stop at the single per-attempt deadline instead
+    // of resetting the timeout on each chunk, while keeping the received 200 status.
+    let slow_bytes = Arc::new(AtomicUsize::new(0));
+    let slow_server = FakeDataplane::start(vec![ServerStep::StreamBody {
+        status: 200,
+        reason: "OK",
+        chunk_size: 4096,
+        chunk_count: 25,
+        chunk_delay: Duration::from_millis(40),
+        bytes_written: Arc::clone(&slow_bytes),
+    }])
+    .await;
+    let slow_analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        slow_server.url.clone(),
+        RetryConfig {
+            max_retries: 3,
+            max_elapsed_retry_time: Duration::from_millis(150),
+            base_delay: Duration::from_millis(10),
+            max_backoff_delay: Duration::from_millis(20),
+            jitter_ratio: 0.0,
+        },
+    );
+
+    let start = Instant::now();
+    let slow_result = slow_analytics.send(&track_message("Slow Chunked Body")).await;
+    let elapsed = start.elapsed();
+    let (slow_count, _) = slow_server.finish().await;
+    assert!(slow_result.is_ok(), "expected success, got {:?}", slow_result);
+    assert_eq!(slow_count, 1);
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "chunked drain must stop near 150ms total deadline rather than 1000ms, elapsed {:?}",
+        elapsed
+    );
+}
+
 fn body_json(request: &RecordedRequest) -> serde_json::Value {
     serde_json::from_str(&request.body).expect("request body must be JSON")
 }
@@ -1207,5 +1329,116 @@ mod sync_integration_tests {
             }
             other => panic!("expected RetryExhausted(ClientTimeout), got {:?}", other),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_body_stalled_until_deadline_keeps_received_success() {
+        // Fixture: body_read_failure_keeps_status_classification (SDK-RUST-ASYNC-012)
+        let server = FakeDataplane::start(vec![ServerStep::StallBody {
+            status: 200,
+            reason: "OK",
+        }])
+        .await;
+        let url = server.url.clone();
+
+        let start = Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                url,
+                RetryConfig {
+                    max_retries: 3,
+                    max_elapsed_retry_time: Duration::from_millis(150),
+                    base_delay: Duration::from_millis(10),
+                    max_backoff_delay: Duration::from_millis(20),
+                    jitter_ratio: 0.0,
+                },
+            );
+            analytics.send(&track_message("Sync Stalled Body"))
+        })
+        .await
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        let (count, _) = server.finish().await;
+        assert!(
+            result.is_ok(),
+            "a received 200 must not become a timeout: {:?}",
+            result
+        );
+        assert_eq!(count, 1);
+        assert!(elapsed < Duration::from_secs(2), "elapsed {:?}", elapsed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_drains_multi_mib_response_body_in_chunks_and_bounds_slow_body_by_deadline() {
+        let bytes_written = Arc::new(AtomicUsize::new(0));
+        let total_bytes = 8 * 1024 * 1024;
+        let server = FakeDataplane::start(vec![ServerStep::StreamBody {
+            status: 200,
+            reason: "OK",
+            chunk_size: 64 * 1024,
+            chunk_count: 128,
+            chunk_delay: Duration::ZERO,
+            bytes_written: Arc::clone(&bytes_written),
+        }])
+        .await;
+        let url = server.url.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                url,
+                fast_retry_config(3),
+            );
+            analytics.send(&track_message("Large Sync Body"))
+        })
+        .await
+        .unwrap();
+
+        let (count, _) = server.finish().await;
+        assert!(result.is_ok(), "expected success, got {:?}", result);
+        assert_eq!(count, 1);
+        assert_eq!(bytes_written.load(Ordering::SeqCst), total_bytes);
+
+        let slow_bytes = Arc::new(AtomicUsize::new(0));
+        let slow_server = FakeDataplane::start(vec![ServerStep::StreamBody {
+            status: 200,
+            reason: "OK",
+            chunk_size: 4096,
+            chunk_count: 25,
+            chunk_delay: Duration::from_millis(40),
+            bytes_written: Arc::clone(&slow_bytes),
+        }])
+        .await;
+        let slow_url = slow_server.url.clone();
+
+        let start = Instant::now();
+        let slow_result = tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                slow_url,
+                RetryConfig {
+                    max_retries: 3,
+                    max_elapsed_retry_time: Duration::from_millis(150),
+                    base_delay: Duration::from_millis(10),
+                    max_backoff_delay: Duration::from_millis(20),
+                    jitter_ratio: 0.0,
+                },
+            );
+            analytics.send(&track_message("Slow Sync Chunked Body"))
+        })
+        .await
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        let (slow_count, _) = slow_server.finish().await;
+        assert!(slow_result.is_ok(), "expected success, got {:?}", slow_result);
+        assert_eq!(slow_count, 1);
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "chunked drain must stop near 150ms total deadline rather than 1000ms, elapsed {:?}",
+            elapsed
+        );
     }
 }

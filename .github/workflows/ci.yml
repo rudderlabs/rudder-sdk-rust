@@ -81,6 +81,66 @@ jobs:
       - name: Build library and binary with Rust 1.85
         run: cargo +1.85.0 build --locked --no-default-features --features "${{ matrix.features }}"
 
+      - name: Build downstream edition-2021 consumer with fresh lockfile on Rust 1.85
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: |
+          downstream_dir="$RUNNER_TEMP/msrv-downstream"
+          rm -rf "$downstream_dir"
+          mkdir -p "$downstream_dir/src"
+          lib_features=""
+          has_sync=false
+          IFS=',' read -r -a raw_features <<< "$FEATURES"
+          for feat in "${raw_features[@]}"; do
+            if [[ "$feat" == "sync" ]]; then
+              has_sync=true
+            fi
+            if [[ "$feat" != "cli" && -n "$feat" ]]; then
+              lib_features+="${lib_features:+, }\"$feat\""
+            fi
+          done
+          cat > "$downstream_dir/Cargo.toml" <<EOF
+          [package]
+          name = "msrv-downstream-smoke"
+          version = "0.1.0"
+          edition = "2021"
+          resolver = "3"
+          publish = false
+
+          [dependencies]
+          rudderanalytics = { path = "$GITHUB_WORKSPACE", default-features = false, features = [$lib_features] }
+          EOF
+          cat > "$downstream_dir/src/main.rs" <<'EOF'
+          use rudderanalytics::message::{Message, Track};
+          use rudderanalytics::RudderAnalytics;
+
+          fn main() {
+              let _client = RudderAnalytics::load(
+                  "write-key".to_string(),
+                  "https://dataplane.example.com".to_string(),
+              );
+              let _msg = Message::Track(Track {
+                  user_id: Some("user-1".to_string()),
+                  event: "Smoke".to_string(),
+                  ..Default::default()
+              });
+          }
+          EOF
+          if [[ "$has_sync" == true ]]; then
+            cat >> "$downstream_dir/src/main.rs" <<'EOF'
+
+          #[allow(dead_code)]
+          fn check_sync_client() {
+              let _sync_client = rudderanalytics::SyncRudderAnalytics::load(
+                  "write-key".to_string(),
+                  "https://dataplane.example.com".to_string(),
+              );
+          }
+          EOF
+          fi
+          cargo +1.85.0 build --manifest-path "$downstream_dir/Cargo.toml"
+          test -f "$downstream_dir/Cargo.lock"
+
   release-workflow-tests:
     name: Release workflow tests
     runs-on: ubuntu-latest

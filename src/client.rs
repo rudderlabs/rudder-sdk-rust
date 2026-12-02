@@ -56,6 +56,29 @@ fn select_blocking_tls_backend(
     builder
 }
 
+/// Return the builder that the default async constructors use: the SDK TLS
+/// backend, the SDK connect timeout, and no reqwest retries, so the SDK retry
+/// loop controls every retry.
+fn default_async_client_builder() -> reqwest::ClientBuilder {
+    select_async_tls_backend(
+        reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .retry(reqwest::retry::never()),
+    )
+}
+
+/// Return the builder that the default blocking constructors use: the SDK TLS
+/// backend, the SDK connect timeout, and no reqwest retries, so the SDK retry
+/// loop controls every retry.
+#[cfg(feature = "sync")]
+fn default_blocking_client_builder() -> reqwest::blocking::ClientBuilder {
+    select_blocking_tls_backend(
+        reqwest::blocking::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .retry(reqwest::retry::never()),
+    )
+}
+
 /// Placeholder that `Debug` output shows in place of the write key.
 const REDACTED_WRITE_KEY: &str = "[REDACTED]";
 
@@ -119,13 +142,9 @@ impl RudderAnalytics {
         Self {
             write_key,
             data_plane_url,
-            client: select_async_tls_backend(
-                reqwest::Client::builder()
-                    .connect_timeout(CONNECT_TIMEOUT)
-                    .retry(reqwest::retry::never()),
-            )
-            .build()
-            .expect("failed to build async reqwest client"),
+            client: default_async_client_builder()
+                .build()
+                .expect("failed to build async reqwest client"),
             retry_config: retry_config.validated(),
         }
     }
@@ -332,13 +351,9 @@ impl SyncRudderAnalytics {
         Self {
             write_key,
             data_plane_url,
-            client: select_blocking_tls_backend(
-                reqwest::blocking::Client::builder()
-                    .connect_timeout(CONNECT_TIMEOUT)
-                    .retry(reqwest::retry::never()),
-            )
-            .build()
-            .expect("failed to build blocking reqwest client"),
+            client: default_blocking_client_builder()
+                .build()
+                .expect("failed to build blocking reqwest client"),
             retry_config: retry_config.validated(),
         }
     }
@@ -549,6 +564,7 @@ mod tests {
     use reqwest::StatusCode;
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn async_client_debug_output_redacts_write_key() {
@@ -749,6 +765,128 @@ mod tests {
             event: "Order Completed".to_string(),
             ..Default::default()
         })
+    }
+
+    /// Start a cleartext HTTP/2 server that refuses the first stream with
+    /// `REFUSED_STREAM` and accepts every later stream with `200 OK`.
+    ///
+    /// Returns the server URL and the `Rsa-Retry-Attempt` value of each
+    /// request, in arrival order.
+    fn start_refused_stream_h2_server() -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&attempts);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind h2 server");
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let url = format!("http://{}", listener.local_addr().expect("server address"));
+
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("h2 server runtime");
+            runtime.block_on(async move {
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let recorded = Arc::clone(&recorded);
+                    tokio::spawn(async move {
+                        let Ok(mut connection) = h2::server::handshake(socket).await else {
+                            return;
+                        };
+                        while let Some(Ok((request, mut respond))) = connection.accept().await {
+                            let attempt = request
+                                .headers()
+                                .get(HEADER_RETRY_ATTEMPT)
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned);
+                            let is_first = {
+                                let mut attempts = recorded.lock().expect("attempts lock");
+                                attempts.push(attempt);
+                                attempts.len() == 1
+                            };
+                            if is_first {
+                                respond.send_reset(h2::Reason::REFUSED_STREAM);
+                                continue;
+                            }
+                            tokio::spawn(async move {
+                                let mut body = request.into_body();
+                                while let Some(Ok(chunk)) = body.data().await {
+                                    let _ = body.flow_control().release_capacity(chunk.len());
+                                }
+                                let response = http::Response::builder()
+                                    .status(200)
+                                    .body(())
+                                    .expect("h2 response");
+                                if let Ok(mut stream) = respond.send_response(response, false) {
+                                    let _ =
+                                        stream.send_data(bytes::Bytes::from_static(b"OK"), true);
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+        });
+
+        (url, attempts)
+    }
+
+    fn fast_retry_config() -> RetryConfig {
+        RetryConfig {
+            base_delay: Duration::from_millis(10),
+            jitter_ratio: 0.0,
+            ..RetryConfig::default()
+        }
+        .validated()
+    }
+
+    fn assert_refused_stream_retried_by_sdk(attempts: &Arc<Mutex<Vec<Option<String>>>>) {
+        let attempts = attempts.lock().expect("attempts lock").clone();
+        assert_eq!(
+            attempts,
+            vec![None, Some("1".to_string())],
+            "only the SDK retry loop may resend a refused stream, with retry headers"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn async_default_client_leaves_http2_refused_stream_retries_to_sdk() {
+        let (url, attempts) = start_refused_stream_h2_server();
+        let client = RudderAnalytics {
+            write_key: "write-key".to_string(),
+            data_plane_url: url,
+            client: default_async_client_builder()
+                .http2_prior_knowledge()
+                .build()
+                .expect("h2 client"),
+            retry_config: fast_retry_config(),
+        };
+
+        client.send(&valid_track()).await.expect("retry delivers");
+
+        assert_refused_stream_retried_by_sdk(&attempts);
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn sync_default_client_leaves_http2_refused_stream_retries_to_sdk() {
+        let (url, attempts) = start_refused_stream_h2_server();
+        let client = SyncRudderAnalytics {
+            write_key: "write-key".to_string(),
+            data_plane_url: url,
+            client: default_blocking_client_builder()
+                .http2_prior_knowledge()
+                .build()
+                .expect("h2 client"),
+            retry_config: fast_retry_config(),
+        };
+
+        client.send(&valid_track()).expect("retry delivers");
+
+        assert_refused_stream_retried_by_sdk(&attempts);
     }
 
     #[test]

@@ -56,6 +56,9 @@ fn select_blocking_tls_backend(
     builder
 }
 
+/// Placeholder that `Debug` output shows in place of the write key.
+const REDACTED_WRITE_KEY: &str = "[REDACTED]";
+
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedDelivery {
     pub(crate) path: &'static str,
@@ -75,12 +78,24 @@ pub(crate) fn prepare_delivery(msg: &Message) -> Result<PreparedDelivery, Analyt
 ///
 /// Uses `reqwest::Client` and Tokio timers so HTTP requests and retry waits
 /// yield to the caller's Tokio-compatible async runtime.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RudderAnalytics {
     write_key: String,
     data_plane_url: String,
     client: reqwest::Client,
     retry_config: RetryConfig,
+}
+
+/// Debug output redacts the write key so diagnostic logs do not expose it.
+impl std::fmt::Debug for RudderAnalytics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RudderAnalytics")
+            .field("write_key", &REDACTED_WRITE_KEY)
+            .field("data_plane_url", &self.data_plane_url)
+            .field("client", &self.client)
+            .field("retry_config", &self.retry_config)
+            .finish()
+    }
 }
 
 impl RudderAnalytics {
@@ -269,12 +284,25 @@ fn classify_reqwest_error(err: reqwest::Error) -> Result<DeliveryDecision, Analy
 /// `std::thread::sleep`, and the shared retry core plus the SDK-owned 5-second
 /// maximum blocking retry delay limit.
 #[cfg(feature = "sync")]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SyncRudderAnalytics {
     write_key: String,
     data_plane_url: String,
     client: reqwest::blocking::Client,
     retry_config: RetryConfig,
+}
+
+#[cfg(feature = "sync")]
+/// Debug output redacts the write key so diagnostic logs do not expose it.
+impl std::fmt::Debug for SyncRudderAnalytics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncRudderAnalytics")
+            .field("write_key", &REDACTED_WRITE_KEY)
+            .field("data_plane_url", &self.data_plane_url)
+            .field("client", &self.client)
+            .field("retry_config", &self.retry_config)
+            .finish()
+    }
 }
 
 #[cfg(feature = "sync")]
@@ -511,6 +539,50 @@ mod tests {
     use reqwest::StatusCode;
     use std::cell::RefCell;
     use std::collections::VecDeque;
+
+    #[test]
+    fn async_client_debug_output_redacts_write_key() {
+        let client = RudderAnalytics::load(
+            "secret-write-key-123".to_string(),
+            "https://example.invalid".to_string(),
+        );
+        let rendered = format!("{client:?}");
+        assert!(!rendered.contains("secret-write-key-123"), "{rendered}");
+        assert!(rendered.contains(REDACTED_WRITE_KEY), "{rendered}");
+        assert!(rendered.contains("https://example.invalid"), "{rendered}");
+
+        let custom = RudderAnalytics::load_with_http_client_builder(
+            "secret-write-key-123".to_string(),
+            "https://example.invalid".to_string(),
+            RetryConfig::default(),
+            reqwest::Client::builder(),
+        )
+        .expect("client builds");
+        let rendered = format!("{custom:#?}");
+        assert!(!rendered.contains("secret-write-key-123"), "{rendered}");
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn sync_client_debug_output_redacts_write_key() {
+        let client = SyncRudderAnalytics::load(
+            "secret-write-key-123".to_string(),
+            "https://example.invalid".to_string(),
+        );
+        let rendered = format!("{client:?}");
+        assert!(!rendered.contains("secret-write-key-123"), "{rendered}");
+        assert!(rendered.contains(REDACTED_WRITE_KEY), "{rendered}");
+
+        let custom = SyncRudderAnalytics::load_with_http_client_builder(
+            "secret-write-key-123".to_string(),
+            "https://example.invalid".to_string(),
+            RetryConfig::default(),
+            reqwest::blocking::Client::builder(),
+        )
+        .expect("client builds");
+        let rendered = format!("{custom:#?}");
+        assert!(!rendered.contains("secret-write-key-123"), "{rendered}");
+    }
 
     #[derive(Debug, Clone)]
     struct RecordedAttempt {

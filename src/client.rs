@@ -107,7 +107,10 @@ impl RudderAnalytics {
     /// Initialize the async RudderStack client with validated custom retry settings.
     ///
     /// Out-of-range values are clamped to SDK-owned bounds; retry behavior
-    /// remains mandatory for retryable failures.
+    /// remains mandatory for retryable failures. The SDK disables reqwest's
+    /// built-in retries, including HTTP/2 refused-stream retries, so
+    /// `retry_config` controls every retry and every retry carries the SDK
+    /// retry headers.
     pub fn load_with_retry_config(
         write_key: String,
         data_plane_url: String,
@@ -117,7 +120,9 @@ impl RudderAnalytics {
             write_key,
             data_plane_url,
             client: select_async_tls_backend(
-                reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT),
+                reqwest::Client::builder()
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .retry(reqwest::retry::never()),
             )
             .build()
             .expect("failed to build async reqwest client"),
@@ -315,7 +320,10 @@ impl SyncRudderAnalytics {
     /// Initialize the blocking RudderStack client with validated custom retry settings.
     ///
     /// Out-of-range values are clamped to SDK-owned bounds; retry behavior
-    /// remains mandatory for retryable failures.
+    /// remains mandatory for retryable failures. The SDK disables reqwest's
+    /// built-in retries, including HTTP/2 refused-stream retries, so
+    /// `retry_config` controls every retry and every retry carries the SDK
+    /// retry headers.
     pub fn load_with_retry_config(
         write_key: String,
         data_plane_url: String,
@@ -325,7 +333,9 @@ impl SyncRudderAnalytics {
             write_key,
             data_plane_url,
             client: select_blocking_tls_backend(
-                reqwest::blocking::Client::builder().connect_timeout(CONNECT_TIMEOUT),
+                reqwest::blocking::Client::builder()
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .retry(reqwest::retry::never()),
             )
             .build()
             .expect("failed to build blocking reqwest client"),

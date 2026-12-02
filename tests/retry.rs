@@ -847,6 +847,61 @@ async fn async_http_client_builder_is_used_and_sdk_keeps_retry_control() {
     assert_eq!(requests[1].header("rsa-retry-reason"), Some("server-503"));
 }
 
+#[tokio::test]
+async fn async_redirect_loop_returns_send_request_error_without_sdk_retries() {
+    let steps = (0..50)
+        .map(|_| respond_with_header(307, "Temporary Redirect", "Location", "/v1/track"))
+        .collect();
+    let server = FakeDataplane::start(steps).await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+
+    let result = analytics.send(&track_message("Redirect Loop")).await;
+    let (count, requests) = server.finish().await;
+
+    match result {
+        Err(AnalyticsError::SendRequestError(err)) => {
+            assert!(err.is_redirect(), "expected redirect error, got {:?}", err);
+        }
+        other => panic!("expected SendRequestError(is_redirect), got {:?}", other),
+    }
+    // Default reqwest redirect policy follows 10 hops (1 initial POST + 10 redirects = 11 POSTs)
+    // and must not repeat the chain across the 4 SDK attempts (44 POSTs).
+    assert_eq!(count, 11);
+    assert!(requests
+        .iter()
+        .all(|req| req.header("rsa-retry-attempt").is_none()));
+
+    let limited_steps = (0..20)
+        .map(|_| respond_with_header(307, "Temporary Redirect", "Location", "/v1/track"))
+        .collect();
+    let limited_server = FakeDataplane::start(limited_steps).await;
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(2));
+    let limited_analytics = RudderAnalytics::load_with_http_client_builder(
+        "write-key".to_string(),
+        limited_server.url.clone(),
+        fast_retry_config(3),
+        builder,
+    )
+    .expect("builder must produce a client");
+
+    let limited_result = limited_analytics
+        .send(&track_message("Limited Redirect Loop"))
+        .await;
+    let (limited_count, _) = limited_server.finish().await;
+
+    match limited_result {
+        Err(AnalyticsError::SendRequestError(err)) => {
+            assert!(err.is_redirect(), "expected redirect error, got {:?}", err);
+        }
+        other => panic!("expected SendRequestError(is_redirect), got {:?}", other),
+    }
+    assert_eq!(limited_count, 3);
+}
+
 #[cfg(feature = "sync")]
 mod sync_integration_tests {
     use super::*;
@@ -1051,6 +1106,68 @@ mod sync_integration_tests {
         }
         assert!(requests[0].header("rsa-retry-attempt").is_none());
         assert_eq!(requests[1].header("rsa-retry-attempt"), Some("1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_redirect_loop_returns_send_request_error_without_sdk_retries() {
+        let steps = (0..50)
+            .map(|_| respond_with_header(307, "Temporary Redirect", "Location", "/v1/track"))
+            .collect();
+        let server = FakeDataplane::start(steps).await;
+        let url = server.url.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                url,
+                fast_retry_config(3),
+            );
+            analytics.send(&track_message("Sync Redirect Loop"))
+        })
+        .await
+        .unwrap();
+
+        let (count, requests) = server.finish().await;
+        match result {
+            Err(AnalyticsError::SendRequestError(err)) => {
+                assert!(err.is_redirect(), "expected redirect error, got {:?}", err);
+            }
+            other => panic!("expected SendRequestError(is_redirect), got {:?}", other),
+        }
+        assert_eq!(count, 11);
+        assert!(requests
+            .iter()
+            .all(|req| req.header("rsa-retry-attempt").is_none()));
+
+        let limited_steps = (0..20)
+            .map(|_| respond_with_header(307, "Temporary Redirect", "Location", "/v1/track"))
+            .collect();
+        let limited_server = FakeDataplane::start(limited_steps).await;
+        let limited_url = limited_server.url.clone();
+
+        let limited_result = tokio::task::spawn_blocking(move || {
+            let builder = reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::limited(2));
+            let analytics = SyncRudderAnalytics::load_with_http_client_builder(
+                "write-key".to_string(),
+                limited_url,
+                fast_retry_config(3),
+                builder,
+            )
+            .expect("builder must produce a client");
+            analytics.send(&track_message("Sync Limited Redirect Loop"))
+        })
+        .await
+        .unwrap();
+
+        let (limited_count, _) = limited_server.finish().await;
+        match limited_result {
+            Err(AnalyticsError::SendRequestError(err)) => {
+                assert!(err.is_redirect(), "expected redirect error, got {:?}", err);
+            }
+            other => panic!("expected SendRequestError(is_redirect), got {:?}", other),
+        }
+        assert_eq!(limited_count, 3);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

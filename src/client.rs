@@ -183,12 +183,7 @@ impl RudderAnalytics {
                     status_code: None,
                     retry_after: None,
                 },
-                Err(PostError::Reqwest(err)) => {
-                    if err.is_builder() {
-                        return Err(AnalyticsError::SendRequestError(err));
-                    }
-                    classify_transport_error(&err)
-                }
+                Err(PostError::Reqwest(err)) => classify_reqwest_error(err)?,
             };
 
             let after_now = origin.elapsed();
@@ -255,6 +250,13 @@ impl RudderAnalytics {
 enum PostError {
     DeadlineTimeout,
     Reqwest(reqwest::Error),
+}
+
+fn classify_reqwest_error(err: reqwest::Error) -> Result<DeliveryDecision, AnalyticsError> {
+    if err.is_builder() || err.is_redirect() {
+        return Err(AnalyticsError::SendRequestError(err));
+    }
+    Ok(classify_transport_error(&err))
 }
 
 /// Opt-in synchronous (blocking) RudderStack analytics client.
@@ -362,12 +364,7 @@ impl SyncRudderAnalytics {
 
             let decision = match attempt_result {
                 Ok((status, headers)) => classify_response(status, &headers),
-                Err(err) => {
-                    if err.is_builder() {
-                        return Err(AnalyticsError::SendRequestError(err));
-                    }
-                    classify_transport_error(&err)
-                }
+                Err(err) => classify_reqwest_error(err)?,
             };
 
             let after_now = origin.elapsed();

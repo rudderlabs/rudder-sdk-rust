@@ -141,6 +141,33 @@ jobs:
           cargo +1.85.0 build --manifest-path "$downstream_dir/Cargo.toml"
           test -f "$downstream_dir/Cargo.lock"
 
+          workspace_dir="$RUNNER_TEMP/msrv-workspace"
+          rm -rf "$workspace_dir"
+          mkdir -p "$workspace_dir/app/src"
+          cp "$downstream_dir/src/main.rs" "$workspace_dir/app/src/main.rs"
+          cat > "$workspace_dir/Cargo.toml" <<'EOF'
+          [workspace]
+          members = ["app"]
+          resolver = "3"
+
+          [workspace.package]
+          edition = "2021"
+          rust-version = "1.85"
+          EOF
+          cat > "$workspace_dir/app/Cargo.toml" <<EOF
+          [package]
+          name = "msrv-workspace-member"
+          version = "0.1.0"
+          edition.workspace = true
+          rust-version.workspace = true
+          publish = false
+
+          [dependencies]
+          rudderanalytics = { path = "$GITHUB_WORKSPACE", default-features = false, features = [$lib_features] }
+          EOF
+          cargo generate-lockfile --manifest-path "$workspace_dir/Cargo.toml"
+          cargo +1.85.0 build --locked --manifest-path "$workspace_dir/Cargo.toml"
+
   release-workflow-tests:
     name: Release workflow tests
     runs-on: ubuntu-latest

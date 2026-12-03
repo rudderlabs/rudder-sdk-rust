@@ -210,7 +210,8 @@ pub(crate) fn classify_response(status: StatusCode, headers: &HeaderMap) -> Deli
             reason: TerminalReason::UnprocessablePayload,
             status_code: Some(code),
         },
-        429 | 400..=499 | 500..=599 => DeliveryDecision::Retryable {
+        // 429, the 4xx statuses not handled above, and all 5xx statuses.
+        _ if status.is_client_error() || status.is_server_error() => DeliveryDecision::Retryable {
             reason: RetryReason::ServerStatus(code),
             status_code: Some(code),
             retry_after: parse_retry_after(headers),

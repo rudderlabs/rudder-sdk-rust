@@ -25,7 +25,7 @@
 
 ## Requirements
 
-- **Rust:** 1.85 or newer (`rust-version = "1.85"`).
+- **Rust:** 1.85 or newer (`rust-version = "1.85"`). On Rust 1.85 to 1.87, applications that use `edition = "2021"` (or older) must set `resolver = "3"` in `[package]` (or in `[workspace]` for a Cargo workspace) so Cargo selects MSRV-compatible transitive dependencies (`edition = "2024"` enables resolver 3 by default). If you generate `Cargo.lock` with a newer Rust toolchain while supporting Rust 1.85, set `rust-version = "1.85"` in `[package]` on each consuming package. In a Cargo workspace, `[workspace.package]` only defines values for inheritance, so each consuming member must also set `rust-version.workspace = true` (or `rust-version = "1.85"`) in its own `[package]` section.
 - **Async runtime:** The default `RudderAnalytics` client uses `reqwest::Client` and Tokio timers and runs inside a Tokio-compatible runtime.
 - **TLS features:** `default-tls` (default, `native-tls`) or `rustls-tls` (`rustls`).
 
@@ -174,7 +174,7 @@ You own the transport settings on the builder: TLS backend and certificates, pro
 | `use rudderanalytics::client::RudderAnalytics;` | Removed; import `rudderanalytics::RudderAnalytics` (async) or `rudderanalytics::SyncRudderAnalytics` (`sync` feature) |
 | Blocking `analytics.send(&msg)?` | Async `analytics.send(&msg).await?` (or `SyncRudderAnalytics::send(&msg)?` with `features = ["sync"]`) |
 | `RetryConfig { enabled: false, .. }` / `RetryConfig::disabled()` | Removed; retries are mandatory and `RetryConfig` values are clamped to SDK-owned bounds |
-| `reqwest` 0.11 | `reqwest` 0.13 (MSRV Rust 1.85+; `default-tls` uses `native-tls`, `rustls-tls` uses `rustls`) |
+| `reqwest` 0.11 | `reqwest` 0.13 (MSRV Rust 1.85+; `default-tls` uses `native-tls`, `rustls-tls` uses `rustls`; on Rust 1.85 to 1.87, `edition = "2021"` applications must set `resolver = "3"`, and when generating `Cargo.lock` with a newer toolchain, each consuming package must set `rust-version = "1.85"` or inherit `[workspace.package]` via `rust-version.workspace = true`) |
 | Generic `InvalidRequest` on retry exhaustion | Matchable `Error::RetryExhausted` and (sync) `Error::RetryableLater` preserving full `Retry-After` |
 | Public `client` field for a custom `reqwest` client | `load_with_http_client_builder` with a `reqwest::ClientBuilder` (or `reqwest::blocking::ClientBuilder` for `SyncRudderAnalytics`); the SDK disables reqwest's own retries |
 | Message structs without a `messageId` field | `Identify`, `Track`, `Page`, `Screen`, `Group`, and `Alias` have an optional `message_id`; struct literals without `..Default::default()` must add `message_id: None` |

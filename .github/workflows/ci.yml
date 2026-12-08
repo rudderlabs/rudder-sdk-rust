@@ -34,6 +34,9 @@ jobs:
       - name: Run tests
         run: cargo test --locked --no-default-features --features "${{ matrix.features }}"
 
+      - name: Build examples
+        run: cargo build --locked --examples --no-default-features --features "${{ matrix.features }}"
+
   package:
     name: Validate crate package
     runs-on: ubuntu-latest

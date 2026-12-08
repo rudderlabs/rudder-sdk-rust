@@ -34,6 +34,26 @@ jobs:
       - name: Run tests
         run: cargo test --locked --no-default-features --features "${{ matrix.features }}"
 
+  package:
+    name: Validate crate package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: audit
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show Rust toolchain
+        run: rustc --version && cargo --version
+
+      - name: Validate crate packaging
+        run: cargo package --locked
+
   release-workflow-tests:
     name: Release workflow tests
     runs-on: ubuntu-latest

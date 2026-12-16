@@ -165,7 +165,30 @@ pub(crate) enum DeliveryDecision {
     Terminal {
         reason: TerminalReason,
         status_code: Option<u16>,
+        status_text: Option<&'static str>,
+        server_message: Option<String>,
     },
+}
+
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 65_536;
+
+pub(crate) fn extract_server_reason(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        for key in ["error", "message", "detail", "reason"] {
+            if let Some(value) = map.get(key).and_then(|v| v.as_str()) {
+                let candidate = value.trim();
+                if !candidate.is_empty() {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    Some(trimmed.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,8 +198,18 @@ pub(crate) enum RuntimeProfile {
     SyncNoQueue,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn classify_response(status: StatusCode, headers: &HeaderMap) -> DeliveryDecision {
+    classify_response_with_body(status, headers, None)
+}
+
+pub(crate) fn classify_response_with_body(
+    status: StatusCode,
+    headers: &HeaderMap,
+    server_message: Option<String>,
+) -> DeliveryDecision {
     let code = status.as_u16();
+    let status_text = status.canonical_reason();
     if status.is_success() {
         return DeliveryDecision::Success;
     }
@@ -185,30 +218,44 @@ pub(crate) fn classify_response(status: StatusCode, headers: &HeaderMap) -> Deli
         400 => DeliveryDecision::Terminal {
             reason: TerminalReason::BadRequest,
             status_code: Some(code),
+            status_text,
+            server_message,
         },
         401 => DeliveryDecision::Terminal {
             reason: TerminalReason::InvalidWriteKey,
             status_code: Some(code),
+            status_text,
+            server_message,
         },
         403 => DeliveryDecision::Terminal {
             reason: TerminalReason::Forbidden,
             status_code: Some(code),
+            status_text,
+            server_message,
         },
         404 => DeliveryDecision::Terminal {
             reason: TerminalReason::NotFound,
             status_code: Some(code),
+            status_text,
+            server_message,
         },
         413 => DeliveryDecision::Terminal {
             reason: TerminalReason::PayloadTooLarge,
             status_code: Some(code),
+            status_text,
+            server_message,
         },
         415 => DeliveryDecision::Terminal {
             reason: TerminalReason::UnsupportedMediaType,
             status_code: Some(code),
+            status_text,
+            server_message,
         },
         422 => DeliveryDecision::Terminal {
             reason: TerminalReason::UnprocessablePayload,
             status_code: Some(code),
+            status_text,
+            server_message,
         },
         // 429, the 4xx statuses not handled above, and all 5xx statuses.
         _ if status.is_client_error() || status.is_server_error() => DeliveryDecision::Retryable {
@@ -219,6 +266,8 @@ pub(crate) fn classify_response(status: StatusCode, headers: &HeaderMap) -> Deli
         _ => DeliveryDecision::Terminal {
             reason: TerminalReason::ProtocolIncompatible,
             status_code: Some(code),
+            status_text,
+            server_message,
         },
     }
 }
@@ -488,14 +537,25 @@ impl RetryLoopState {
             DeliveryDecision::Terminal {
                 reason,
                 status_code,
-            } => Err(AnalyticsError::InvalidRequest(format!(
-                "status code: {}, attempts: {}, reason: {}",
-                status_code
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "none".to_string()),
-                self.attempts,
-                reason.as_str()
-            ))),
+                status_text,
+                server_message,
+            } => {
+                let mut details = format!(
+                    "status code: {}, attempts: {}, reason: {}",
+                    status_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "none".to_string()),
+                    self.attempts,
+                    reason.as_str()
+                );
+                if let Some(text) = status_text {
+                    details.push_str(&format!(", status text: {}", text));
+                }
+                if let Some(message) = server_message {
+                    details.push_str(&format!(", server message: {}", message));
+                }
+                Err(AnalyticsError::InvalidRequest(details))
+            }
             DeliveryDecision::Retryable {
                 reason,
                 retry_after,
@@ -670,6 +730,8 @@ mod tests {
             DeliveryDecision::Terminal {
                 reason: TerminalReason::ProtocolIncompatible,
                 status_code: Some(301),
+                status_text: Some("Moved Permanently"),
+                server_message: None,
             }
         );
 
@@ -682,11 +744,14 @@ mod tests {
             (415, TerminalReason::UnsupportedMediaType),
             (422, TerminalReason::UnprocessablePayload),
         ] {
+            let status = StatusCode::from_u16(code).unwrap();
             assert_eq!(
-                classify_response(StatusCode::from_u16(code).unwrap(), &empty),
+                classify_response(status, &empty),
                 DeliveryDecision::Terminal {
                     reason: expected_reason,
                     status_code: Some(code),
+                    status_text: status.canonical_reason(),
+                    server_message: None,
                 },
                 "status {} must be terminal",
                 code
@@ -705,6 +770,23 @@ mod tests {
                 code
             );
         }
+    }
+
+    #[test]
+    fn extracts_server_reason_from_json_and_plain_text() {
+        assert_eq!(
+            extract_server_reason(br#"{"error":"Invalid write key"}"#),
+            Some("Invalid write key".to_string())
+        );
+        assert_eq!(
+            extract_server_reason(br#"{"message":"bad payload"}"#),
+            Some("bad payload".to_string())
+        );
+        assert_eq!(
+            extract_server_reason(b"  plain error text \n"),
+            Some("plain error text".to_string())
+        );
+        assert_eq!(extract_server_reason(b"   "), None);
     }
 
     #[test]

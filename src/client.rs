@@ -1,8 +1,9 @@
 use crate::errors::Error as AnalyticsError;
 use crate::message::Message;
 use crate::retry::{
-    classify_response, classify_transport_error, sample_jitter_unit, AttemptResolution,
-    DeliveryDecision, RetryConfig, RetryLoopState, RetryReason, RuntimeProfile,
+    classify_response_with_body, classify_transport_error, extract_server_reason,
+    sample_jitter_unit, AttemptResolution, DeliveryDecision, RetryConfig, RetryLoopState,
+    RetryReason, RuntimeProfile, MAX_ERROR_BODY_BYTES,
 };
 use crate::ruddermessage::Ruddermessage;
 use crate::utils;
@@ -216,7 +217,9 @@ impl RudderAnalytics {
                 .await;
 
             let decision = match attempt_result {
-                Ok((status, headers)) => classify_response(status, &headers),
+                Ok((status, headers, server_message)) => {
+                    classify_response_with_body(status, &headers, server_message)
+                }
                 Err(PostError::DeadlineTimeout) => DeliveryDecision::Retryable {
                     reason: RetryReason::ClientTimeout,
                     status_code: None,
@@ -250,7 +253,7 @@ impl RudderAnalytics {
         rudder_message: &Ruddermessage,
         retry_headers: HeaderMap,
         remaining: Duration,
-    ) -> Result<(reqwest::StatusCode, HeaderMap), PostError> {
+    ) -> Result<(reqwest::StatusCode, HeaderMap, Option<String>), PostError> {
         let url = format!("{}{}", self.data_plane_url, path);
         let request = self
             .client
@@ -268,11 +271,20 @@ impl RudderAnalytics {
         let status = response.status();
         let headers = response.headers().clone();
 
-        // The status line and headers decide the outcome. Drain the body in chunks
-        // inside the same deadline, so large responses are not buffered in memory
-        // and a body-read failure or deadline does not replace the received status.
+        // The status line and headers decide the outcome. Capture at most
+        // MAX_ERROR_BODY_BYTES of non-2xx error bodies for diagnostics while
+        // draining the rest in chunks under the same deadline, so large
+        // responses are never buffered in memory and a body-read failure or
+        // deadline does not replace the received status.
+        let capture_error_body = !status.is_success();
+        let mut error_body = Vec::new();
         let drain_body = async {
-            while response.chunk().await?.is_some() {}
+            while let Some(chunk) = response.chunk().await? {
+                if capture_error_body && error_body.len() < MAX_ERROR_BODY_BYTES {
+                    let take = chunk.len().min(MAX_ERROR_BODY_BYTES - error_body.len());
+                    error_body.extend_from_slice(&chunk[..take]);
+                }
+            }
             Ok::<(), reqwest::Error>(())
         };
         match tokio::time::timeout_at(deadline, drain_body).await {
@@ -286,7 +298,12 @@ impl RudderAnalytics {
                 status
             ),
         }
-        Ok((status, headers))
+        let server_message = if capture_error_body {
+            extract_server_reason(&error_body)
+        } else {
+            None
+        };
+        Ok((status, headers, server_message))
     }
 }
 
@@ -420,7 +437,9 @@ impl SyncRudderAnalytics {
             );
 
             let decision = match attempt_result {
-                Ok((status, headers)) => classify_response(status, &headers),
+                Ok((status, headers, server_message)) => {
+                    classify_response_with_body(status, &headers, server_message)
+                }
                 Err(err) => classify_reqwest_error(err)?,
             };
 
@@ -449,7 +468,7 @@ impl SyncRudderAnalytics {
         rudder_message: &Ruddermessage,
         retry_headers: HeaderMap,
         remaining: Duration,
-    ) -> Result<(reqwest::StatusCode, HeaderMap), reqwest::Error> {
+    ) -> Result<(reqwest::StatusCode, HeaderMap, Option<String>), reqwest::Error> {
         let url = format!("{}{}", self.data_plane_url, path);
         let mut response = self
             .client
@@ -462,16 +481,38 @@ impl SyncRudderAnalytics {
         let status = response.status();
         let headers = response.headers().clone();
 
-        // The status line and headers decide the outcome. Drain the body in chunks
-        // under the request timeout so large responses are not buffered in memory
-        // and a body-read failure does not replace the received status.
-        if let Err(err) = std::io::copy(&mut response, &mut std::io::sink()) {
-            debug!(
-                "ignoring response body read failure after status {}: {}",
-                status, err
-            );
+        // The status line and headers decide the outcome. Capture at most
+        // MAX_ERROR_BODY_BYTES of non-2xx error bodies for diagnostics while
+        // draining the rest in chunks under the request timeout so large
+        // responses are never buffered in memory and a body-read failure does
+        // not replace the received status.
+        let capture_error_body = !status.is_success();
+        let mut error_body = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match std::io::Read::read(&mut response, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if capture_error_body && error_body.len() < MAX_ERROR_BODY_BYTES {
+                        let take = n.min(MAX_ERROR_BODY_BYTES - error_body.len());
+                        error_body.extend_from_slice(&buf[..take]);
+                    }
+                }
+                Err(err) => {
+                    debug!(
+                        "ignoring response body read failure after status {}: {}",
+                        status, err
+                    );
+                    break;
+                }
+            }
         }
-        Ok((status, headers))
+        let server_message = if capture_error_body {
+            extract_server_reason(&error_body)
+        } else {
+            None
+        };
+        Ok((status, headers, server_message))
     }
 }
 
@@ -557,7 +598,7 @@ mod tests {
     use super::*;
     use crate::message::{Batch, BatchMessage, Track};
     use crate::retry::{
-        HEADER_RETRY_ATTEMPT, HEADER_RETRY_REASON, HEADER_SINCE_FIRST_ATTEMPT,
+        classify_response, HEADER_RETRY_ATTEMPT, HEADER_RETRY_REASON, HEADER_SINCE_FIRST_ATTEMPT,
         HEADER_SINCE_LAST_ATTEMPT,
     };
     use reqwest::header::{HeaderName, HeaderValue};

@@ -20,6 +20,12 @@ enum ServerStep {
     },
     HoldUntilNotify(Arc<Notify>),
     StallForever,
+    /// Send the status line, headers, and a response body.
+    RespondWithBody {
+        status: u16,
+        reason: &'static str,
+        body: String,
+    },
     /// Send the status line and headers, then a body shorter than Content-Length, then close.
     TruncatedBody {
         status: u16,
@@ -124,6 +130,17 @@ impl FakeDataplane {
                                 }
                                 ServerStep::StallForever => {
                                     tokio::time::sleep(Duration::from_secs(60)).await;
+                                }
+                                ServerStep::RespondWithBody { status, reason, body } => {
+                                    let raw = format!(
+                                        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        status,
+                                        reason,
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = stream.write_all(raw.as_bytes()).await;
+                                    let _ = stream.flush().await;
                                 }
                                 ServerStep::TruncatedBody { status, reason, headers } => {
                                     write_partial_body_response(&mut stream, status, reason, &headers).await;
@@ -843,6 +860,77 @@ fn body_json(request: &RecordedRequest) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn async_retries_408_with_stable_message_id() {
+    let server = FakeDataplane::start(vec![
+        respond(408, "Request Timeout"),
+        respond(200, "OK"),
+    ])
+    .await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+    let result = analytics.send(&track_message("408 Async Replay")).await;
+    let (count, reqs) = server.finish().await;
+    assert!(result.is_ok(), "expected 408 recovery, got {:?}", result);
+    assert_eq!(count, 2);
+    assert_eq!(reqs[1].header("rsa-retry-attempt"), Some("1"));
+    assert_eq!(reqs[1].header("rsa-retry-reason"), Some("server-408"));
+    let id0 = body_json(&reqs[0])["messageId"].as_str().unwrap().to_string();
+    let id1 = body_json(&reqs[1])["messageId"].as_str().unwrap().to_string();
+    assert!(!id0.is_empty());
+    assert_eq!(id0, id1);
+}
+
+#[tokio::test]
+async fn async_terminal_error_includes_status_text_and_bounded_server_reason() {
+    let oversized = "x".repeat(70_000);
+    let server = FakeDataplane::start(vec![
+        ServerStep::RespondWithBody {
+            status: 401,
+            reason: "Unauthorized",
+            body: r#"{"error":"Invalid Write Key"}"#.to_string(),
+        },
+        ServerStep::RespondWithBody {
+            status: 400,
+            reason: "Bad Request",
+            body: oversized,
+        },
+    ])
+    .await;
+    let analytics = RudderAnalytics::load_with_retry_config(
+        "write-key".to_string(),
+        server.url.clone(),
+        fast_retry_config(3),
+    );
+
+    let err_401 = analytics.send(&track_message("401 Diag")).await.unwrap_err();
+    match err_401 {
+        AnalyticsError::InvalidRequest(msg) => {
+            assert!(msg.contains("status code: 401"), "got {}", msg);
+            assert!(msg.contains("status text: Unauthorized"), "got {}", msg);
+            assert!(msg.contains("reason: invalid-write-key"), "got {}", msg);
+            assert!(msg.contains("server message: Invalid Write Key"), "got {}", msg);
+        }
+        other => panic!("expected InvalidRequest, got {:?}", other),
+    }
+
+    let err_400 = analytics.send(&track_message("400 Truncated Diag")).await.unwrap_err();
+    match err_400 {
+        AnalyticsError::InvalidRequest(msg) => {
+            assert!(msg.contains("status code: 400"), "got {}", msg);
+            assert!(msg.contains("status text: Bad Request"), "got {}", msg);
+            assert!(msg.len() < 66_000, "diagnostic message must cap body at 65536 bytes, got {}", msg.len());
+        }
+        other => panic!("expected InvalidRequest, got {:?}", other),
+    }
+
+    let (count, _) = server.finish().await;
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
 async fn async_caller_message_id_is_kept_across_retries_and_resends() {
     // Fixture: caller_message_id_is_preserved (SDK-RUST-ASYNC-013)
     let server = FakeDataplane::start(vec![
@@ -1440,5 +1528,91 @@ mod sync_integration_tests {
             "chunked drain must stop near 150ms total deadline rather than 1000ms, elapsed {:?}",
             elapsed
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_retries_408_with_stable_message_id() {
+        let server = FakeDataplane::start(vec![
+            respond(408, "Request Timeout"),
+            respond(200, "OK"),
+        ])
+        .await;
+        let url = server.url.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                url,
+                fast_retry_config(3),
+            );
+            analytics.send(&track_message("408 Sync Replay"))
+        })
+        .await
+        .unwrap();
+
+        let (count, reqs) = server.finish().await;
+        assert!(result.is_ok(), "expected 408 recovery, got {:?}", result);
+        assert_eq!(count, 2);
+        assert_eq!(reqs[1].header("rsa-retry-attempt"), Some("1"));
+        assert_eq!(reqs[1].header("rsa-retry-reason"), Some("server-408"));
+        let id0 = body_json(&reqs[0])["messageId"].as_str().unwrap().to_string();
+        let id1 = body_json(&reqs[1])["messageId"].as_str().unwrap().to_string();
+        assert!(!id0.is_empty());
+        assert_eq!(id0, id1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_terminal_error_includes_status_text_and_bounded_server_reason() {
+        let oversized = "y".repeat(70_000);
+        let server = FakeDataplane::start(vec![
+            ServerStep::RespondWithBody {
+                status: 401,
+                reason: "Unauthorized",
+                body: r#"{"message":"Invalid Write Key"}"#.to_string(),
+            },
+            ServerStep::RespondWithBody {
+                status: 400,
+                reason: "Bad Request",
+                body: oversized,
+            },
+        ])
+        .await;
+        let url = server.url.clone();
+
+        let (err_401, err_400) = tokio::task::spawn_blocking(move || {
+            let analytics = SyncRudderAnalytics::load_with_retry_config(
+                "write-key".to_string(),
+                url,
+                fast_retry_config(3),
+            );
+            (
+                analytics.send(&track_message("401 Sync Diag")).unwrap_err(),
+                analytics.send(&track_message("400 Sync Diag")).unwrap_err(),
+            )
+        })
+        .await
+        .unwrap();
+
+        match err_401 {
+            AnalyticsError::InvalidRequest(msg) => {
+                assert!(msg.contains("status code: 401"), "got {}", msg);
+                assert!(msg.contains("status text: Unauthorized"), "got {}", msg);
+                assert!(msg.contains("reason: invalid-write-key"), "got {}", msg);
+                assert!(msg.contains("server message: Invalid Write Key"), "got {}", msg);
+            }
+            other => panic!("expected InvalidRequest, got {:?}", other),
+        }
+
+        match err_400 {
+            AnalyticsError::InvalidRequest(msg) => {
+                assert!(msg.contains("status code: 400"), "got {}", msg);
+                assert!(msg.contains("status text: Bad Request"), "got {}", msg);
+                assert!(msg.len() < 66_000, "diagnostic message must cap body at 65536 bytes, got {}", msg.len());
+            }
+            other => panic!("expected InvalidRequest, got {:?}", other),
+        }
+
+        let (count, _) = server.finish().await;
+        assert_eq!(count, 2);
     }
 }

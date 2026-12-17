@@ -1,5 +1,5 @@
 name: Coverage
-# Test coverage report. Separate from CI and not a required check, so a tooling problem does not fail CI.
+# This workflow enforces line coverage independently of the required CI checks.
 
 on:
   pull_request:
@@ -36,11 +36,11 @@ jobs:
       - name: Run tests with coverage
         run: cargo llvm-cov --locked --no-default-features --features "default-tls,cli" --lcov --output-path lcov.info
 
-      - name: Report coverage
+      - name: Report and enforce minimum line coverage
+        shell: bash
         run: |
-          cargo llvm-cov report --summary-only
-          total="$(cargo llvm-cov report --summary-only | awk '/^TOTAL/ {print $10}')"
-          echo "Rust unit and integration test line coverage: $total" >> "$GITHUB_STEP_SUMMARY"
+          cargo llvm-cov report --summary-only --fail-under-lines 45 |
+            awk '{print} /^TOTAL/ {print "Rust unit and integration test line coverage: " $10 >> ENVIRON["GITHUB_STEP_SUMMARY"]}'
 
       - name: Upload coverage report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

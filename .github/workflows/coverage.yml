@@ -34,13 +34,8 @@ jobs:
 
       # Measures the `default-tls,cli` test matrix variant; the `rustls-tls` variants are not included.
       - name: Run tests with coverage
+        id: coverage_tests
         run: cargo llvm-cov --locked --no-default-features --features "default-tls,cli" --lcov --output-path lcov.info
-
-      - name: Report and enforce minimum line coverage
-        shell: bash
-        run: |
-          cargo llvm-cov report --summary-only --fail-under-lines 45 |
-            awk '{print} /^TOTAL/ {print "Rust unit and integration test line coverage: " $10 >> ENVIRON["GITHUB_STEP_SUMMARY"]}'
 
       - name: Upload coverage report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -61,3 +56,10 @@ jobs:
       - name: Report SonarCloud scan failure
         if: steps.sonar_scan.outcome == 'failure'
         run: echo "::warning::SonarCloud scan failed. The LCOV artifact is available. See the scan step for details."
+
+      - name: Report and enforce minimum line coverage
+        if: ${{ !cancelled() && steps.coverage_tests.outcome == 'success' }}
+        shell: bash
+        run: |
+          cargo llvm-cov report --summary-only --fail-under-lines 45 |
+            awk '{print} /^TOTAL/ {print "Rust unit and integration test line coverage: " $10 >> ENVIRON["GITHUB_STEP_SUMMARY"]}'

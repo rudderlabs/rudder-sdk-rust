@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.0.3](https://github.com/rudderlabs/rudder-sdk-rust/compare/v2.0.2...v2.0.3) (2026-12-18)
+
+
+### Miscellaneous
+
+* enforce 45% line coverage in the coverage workflow ([#58](https://github.com/rudderlabs/rudder-sdk-rust/issues/58)) ([38f27fe](https://github.com/rudderlabs/rudder-sdk-rust/commit/38f27feb090c8e31cffba219c42c7ce858596ad1))
+* fail the coverage check when the sonarcloud scan fails ([#60](https://github.com/rudderlabs/rudder-sdk-rust/issues/60)) ([e3e0a81](https://github.com/rudderlabs/rudder-sdk-rust/commit/e3e0a8170614801b0f9e3908587985ec7e37f362))
+* run tests on linux and macos ([#61](https://github.com/rudderlabs/rudder-sdk-rust/issues/61)) ([652cfb4](https://github.com/rudderlabs/rudder-sdk-rust/commit/652cfb439f8384a3cf2cb9f67c1605f01313a21a))
+
 ## [2.0.2](https://github.com/rudderlabs/rudder-sdk-rust/compare/v2.0.1...v2.0.2) (2026-12-08)
 
 

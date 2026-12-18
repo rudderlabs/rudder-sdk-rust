@@ -12,10 +12,12 @@ permissions:
 jobs:
   test:
     name: Rust tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        # `default-tls` uses the operating system's TLS library (OpenSSL on Linux, Security.framework on macOS).
+        os: [ubuntu-latest, macos-latest]
         features: [default-tls, rustls-tls, "default-tls,cli", "rustls-tls,cli"]
     steps:
       - name: Harden the runner (Audit all outbound calls)

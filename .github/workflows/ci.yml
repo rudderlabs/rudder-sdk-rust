@@ -12,11 +12,15 @@ permissions:
 jobs:
   test:
     name: Rust tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        # `default-tls` uses the operating system's TLS library (OpenSSL on Linux, Security.framework on macOS).
+        os: [ubuntu-latest, macos-latest]
         features: [default-tls, rustls-tls, "default-tls,cli", "rustls-tls,cli"]
+        # `rustls-tls` bundles its own roots, so the macOS `rustls-tls` cells repeat Linux. PRs skip them; pushes run all cells.
+        exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"macos-latest","features":"rustls-tls"},{"os":"macos-latest","features":"rustls-tls,cli"}]') || fromJSON('[]') }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
